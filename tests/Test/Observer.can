@@ -1,0 +1,400 @@
+module Test.Observer exposing (main, tests)
+
+import Basics exposing (..)
+import Expect
+import Test exposing (..)
+import Observer.Intersection as Intersection exposing (Root(..), Entry, Rect, RootMargin)
+import Observer.Resize as Resize exposing (BoxModel(..), ResizeEntry, BoxSize)
+
+
+
+main : Test
+main =
+    tests
+
+
+tests : Test
+tests =
+    describe "Observer"
+        [ intersectionTests
+        , resizeTests
+        ]
+
+
+intersectionTests : Test
+intersectionTests =
+    describe "Observer.Intersection"
+        [ marginTests
+        , rootTests
+        , configTests
+        , entryTypeTests
+        , rectTypeTests
+        ]
+
+
+marginTests : Test
+marginTests =
+    describe "RootMargin"
+        [ test "noMargin top is zero" <|
+            \() ->
+                Intersection.noMargin.top |> Expect.equal 0
+        , test "noMargin right is zero" <|
+            \() ->
+                Intersection.noMargin.right |> Expect.equal 0
+        , test "noMargin bottom is zero" <|
+            \() ->
+                Intersection.noMargin.bottom |> Expect.equal 0
+        , test "noMargin left is zero" <|
+            \() ->
+                Intersection.noMargin.left |> Expect.equal 0
+        , test "uniformMargin top" <|
+            \() ->
+                (Intersection.uniformMargin 50).top |> Expect.equal 50
+        , test "uniformMargin right" <|
+            \() ->
+                (Intersection.uniformMargin 50).right |> Expect.equal 50
+        , test "uniformMargin bottom" <|
+            \() ->
+                (Intersection.uniformMargin 50).bottom |> Expect.equal 50
+        , test "uniformMargin left" <|
+            \() ->
+                (Intersection.uniformMargin 50).left |> Expect.equal 50
+        , test "uniformMargin negative" <|
+            \() ->
+                (Intersection.uniformMargin -10).top |> Expect.equal -10
+        , test "marginToString no margin" <|
+            \() ->
+                Intersection.marginToString Intersection.noMargin
+                    |> Expect.equal "0px 0px 0px 0px"
+        , test "marginToString uniform" <|
+            \() ->
+                Intersection.marginToString (Intersection.uniformMargin 100)
+                    |> Expect.equal "100px 100px 100px 100px"
+        , test "marginToString asymmetric" <|
+            \() ->
+                Intersection.marginToString { top = 10, right = 20, bottom = 30, left = 40 }
+                    |> Expect.equal "10px 20px 30px 40px"
+        , test "marginToString negative values" <|
+            \() ->
+                Intersection.marginToString { top = -5, right = 0, bottom = -15, left = 0 }
+                    |> Expect.equal "-5px 0px -15px 0px"
+        ]
+
+
+rootTests : Test
+rootTests =
+    describe "Root"
+        [ test "rootToString Viewport" <|
+            \() ->
+                Intersection.rootToString Viewport
+                    |> Expect.equal ""
+        , test "rootToString ElementById" <|
+            \() ->
+                Intersection.rootToString (ElementById "scroll-container")
+                    |> Expect.equal "scroll-container"
+        , test "rootToString empty ElementById" <|
+            \() ->
+                Intersection.rootToString (ElementById "")
+                    |> Expect.equal ""
+        ]
+
+
+configTests : Test
+configTests =
+    describe "defaultConfig"
+        [ test "uses provided id" <|
+            \() ->
+                (Intersection.defaultConfig "my-element" identity).id
+                    |> Expect.equal "my-element"
+        , test "uses threshold [0]" <|
+            \() ->
+                (Intersection.defaultConfig "el" identity).threshold
+                    |> Expect.equal [ 0 ]
+        , test "uses noMargin top" <|
+            \() ->
+                (Intersection.defaultConfig "el" identity).rootMargin.top
+                    |> Expect.equal 0
+        , test "uses noMargin right" <|
+            \() ->
+                (Intersection.defaultConfig "el" identity).rootMargin.right
+                    |> Expect.equal 0
+        , test "uses Viewport root" <|
+            \() ->
+                let
+                    config = Intersection.defaultConfig "el" identity
+                    isViewport r =
+                        case r of
+                            Viewport -> True
+                            ElementById _ -> False
+                in
+                isViewport config.root |> Expect.equal True
+        ]
+
+
+entryTypeTests : Test
+entryTypeTests =
+    describe "Entry type"
+        [ test "entry id accessible" <|
+            \() ->
+                let
+                    entry = makeEntry "hero" True 0.75 Nothing 123.456
+                in
+                entry.id |> Expect.equal "hero"
+        , test "entry isIntersecting" <|
+            \() ->
+                let
+                    entry = makeEntry "hero" True 0.75 Nothing 123.456
+                in
+                entry.isIntersecting |> Expect.equal True
+        , test "entry intersectionRatio" <|
+            \() ->
+                let
+                    entry = makeEntry "hero" True 0.75 Nothing 123.456
+                in
+                entry.intersectionRatio |> Expect.equal 0.75
+        , test "entry with rootBounds" <|
+            \() ->
+                let
+                    bounds = { x = 0, y = 0, width = 800, height = 600, top = 0, right = 800, bottom = 600, left = 0 }
+                    entry = makeEntry "img" False 0 (Just bounds) 0
+                in
+                case entry.rootBounds of
+                    Just r -> r.width |> Expect.equal 800
+                    Nothing -> Expect.fail "Expected Just"
+        , test "entry rootBounds Nothing" <|
+            \() ->
+                let
+                    entry = makeEntry "x" False 0 Nothing 0
+                in
+                case entry.rootBounds of
+                    Just _ -> Expect.fail "Expected Nothing"
+                    Nothing -> Expect.pass
+        , test "entry time is preserved" <|
+            \() ->
+                let
+                    entry = makeEntry "x" False 0 Nothing 999.5
+                in
+                entry.time |> Expect.equal 999.5
+        ]
+
+
+rectTypeTests : Test
+rectTypeTests =
+    describe "Rect type"
+        [ test "x and y" <|
+            \() ->
+                let
+                    r = makeRect 10 20 100 50
+                in
+                ( r.x, r.y ) |> Expect.equal ( 10, 20 )
+        , test "width and height" <|
+            \() ->
+                let
+                    r = makeRect 10 20 100 50
+                in
+                ( r.width, r.height ) |> Expect.equal ( 100, 50 )
+        , test "top and right" <|
+            \() ->
+                let
+                    r = makeRect 10 20 100 50
+                in
+                ( r.top, r.right ) |> Expect.equal ( 20, 110 )
+        , test "bottom and left" <|
+            \() ->
+                let
+                    r = makeRect 10 20 100 50
+                in
+                ( r.bottom, r.left ) |> Expect.equal ( 70, 10 )
+        ]
+
+
+
+-- RESIZE TESTS
+
+
+resizeTests : Test
+resizeTests =
+    describe "Observer.Resize"
+        [ boxModelTests
+        , resizeEntryTests
+        , boxSizeTests
+        ]
+
+
+boxModelTests : Test
+boxModelTests =
+    describe "BoxModel"
+        [ test "ContentBox string" <|
+            \() ->
+                Resize.boxModelToString ContentBox
+                    |> Expect.equal "content-box"
+        , test "BorderBox string" <|
+            \() ->
+                Resize.boxModelToString BorderBox
+                    |> Expect.equal "border-box"
+        , test "DevicePixelContentBox string" <|
+            \() ->
+                Resize.boxModelToString DevicePixelContentBox
+                    |> Expect.equal "device-pixel-content-box"
+        , test "BoxModel pattern match ContentBox" <|
+            \() ->
+                let
+                    isContent b =
+                        case b of
+                            ContentBox -> True
+                            _ -> False
+                in
+                isContent ContentBox |> Expect.equal True
+        , test "BoxModel pattern match BorderBox" <|
+            \() ->
+                let
+                    isBorder b =
+                        case b of
+                            BorderBox -> True
+                            _ -> False
+                in
+                isBorder BorderBox |> Expect.equal True
+        , test "BoxModel pattern match DevicePixelContentBox" <|
+            \() ->
+                let
+                    isDevice b =
+                        case b of
+                            DevicePixelContentBox -> True
+                            _ -> False
+                in
+                isDevice DevicePixelContentBox |> Expect.equal True
+        , test "ContentBox is not BorderBox" <|
+            \() ->
+                let
+                    isBorder b =
+                        case b of
+                            BorderBox -> True
+                            _ -> False
+                in
+                isBorder ContentBox |> Expect.equal False
+        , test "BorderBox is not DevicePixelContentBox" <|
+            \() ->
+                let
+                    isDevice b =
+                        case b of
+                            DevicePixelContentBox -> True
+                            _ -> False
+                in
+                isDevice BorderBox |> Expect.equal False
+        ]
+
+
+resizeEntryTests : Test
+resizeEntryTests =
+    describe "ResizeEntry type"
+        [ test "entry id" <|
+            \() ->
+                (makeResizeEntry "chart" 400 300 420 320 Nothing).id
+                    |> Expect.equal "chart"
+        , test "entry contentBoxSize inlineSize" <|
+            \() ->
+                (makeResizeEntry "chart" 400 300 420 320 Nothing).contentBoxSize.inlineSize
+                    |> Expect.equal 400
+        , test "entry contentBoxSize blockSize" <|
+            \() ->
+                (makeResizeEntry "chart" 400 300 420 320 Nothing).contentBoxSize.blockSize
+                    |> Expect.equal 300
+        , test "entry borderBoxSize inlineSize" <|
+            \() ->
+                (makeResizeEntry "chart" 400 300 420 320 Nothing).borderBoxSize.inlineSize
+                    |> Expect.equal 420
+        , test "entry borderBoxSize blockSize" <|
+            \() ->
+                (makeResizeEntry "chart" 400 300 420 320 Nothing).borderBoxSize.blockSize
+                    |> Expect.equal 320
+        , test "entry with device pixel size" <|
+            \() ->
+                let
+                    entry = makeResizeEntry "canvas" 200 150 200 150 (Just { inlineSize = 400, blockSize = 300 })
+                in
+                case entry.devicePixelContentBoxSize of
+                    Just s -> s.inlineSize |> Expect.equal 400
+                    Nothing -> Expect.fail "Expected Just"
+        , test "entry without device pixel size" <|
+            \() ->
+                let
+                    entry = makeResizeEntry "div" 100 80 120 100 Nothing
+                in
+                case entry.devicePixelContentBoxSize of
+                    Just _ -> Expect.fail "Expected Nothing"
+                    Nothing -> Expect.pass
+        , test "contentRect width" <|
+            \() ->
+                (makeResizeEntry "item" 200 150 200 150 Nothing).contentRect.width
+                    |> Expect.equal 0
+        ]
+
+
+boxSizeTests : Test
+boxSizeTests =
+    describe "BoxSize type"
+        [ test "inlineSize" <|
+            \() ->
+                let
+                    s : BoxSize
+                    s = { inlineSize = 300, blockSize = 200 }
+                in
+                s.inlineSize |> Expect.equal 300
+        , test "blockSize" <|
+            \() ->
+                let
+                    s : BoxSize
+                    s = { inlineSize = 300, blockSize = 200 }
+                in
+                s.blockSize |> Expect.equal 200
+        , test "zero inlineSize" <|
+            \() ->
+                let
+                    s : BoxSize
+                    s = { inlineSize = 0, blockSize = 0 }
+                in
+                s.inlineSize |> Expect.equal 0
+        , test "zero blockSize" <|
+            \() ->
+                let
+                    s : BoxSize
+                    s = { inlineSize = 0, blockSize = 0 }
+                in
+                s.blockSize |> Expect.equal 0
+        ]
+
+
+
+-- HELPERS
+
+
+zeroRect : Rect
+zeroRect =
+    { x = 0, y = 0, width = 0, height = 0, top = 0, right = 0, bottom = 0, left = 0 }
+
+
+makeRect : Float -> Float -> Float -> Float -> Rect
+makeRect x y w h =
+    { x = x, y = y, width = w, height = h, top = y, right = x + w, bottom = y + h, left = x }
+
+
+makeEntry : String -> Bool -> Float -> Maybe Rect -> Float -> Entry
+makeEntry id isIntersecting ratio rootBounds time =
+    { id = id
+    , isIntersecting = isIntersecting
+    , intersectionRatio = ratio
+    , boundingClientRect = zeroRect
+    , intersectionRect = zeroRect
+    , rootBounds = rootBounds
+    , time = time
+    }
+
+
+makeResizeEntry : String -> Float -> Float -> Float -> Float -> Maybe BoxSize -> ResizeEntry
+makeResizeEntry id cInline cBlock bInline bBlock devicePixel =
+    { id = id
+    , contentBoxSize = { inlineSize = cInline, blockSize = cBlock }
+    , borderBoxSize = { inlineSize = bInline, blockSize = bBlock }
+    , devicePixelContentBoxSize = devicePixel
+    , contentRect = zeroRect
+    }

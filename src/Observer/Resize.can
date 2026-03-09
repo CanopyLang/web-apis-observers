@@ -1,0 +1,448 @@
+effect module Observer.Resize where { subscription = MySub } exposing
+    ( Config
+    , BoxModel(..)
+    , ResizeEntry
+    , BoxSize
+    , Rect
+    , observe
+    , observeMany
+    , onSize
+    , boxModelToString
+    , MySub(..)
+    , subMap
+    )
+
+
+{-| Subscribe to size changes on DOM elements.
+
+Uses the browser's ResizeObserver API to efficiently detect when
+individual elements change size, independent of window resize events.
+
+Common use cases include responsive components, auto-sizing text areas,
+chart redraws, and container-aware layouts.
+
+Elements are identified by their DOM ID, which must match an element
+rendered by your view function via `Html.Attributes.id`.
+
+
+# Configuration
+
+@docs Config, BoxModel
+
+
+# Observation Results
+
+@docs ResizeEntry, BoxSize, Rect
+
+
+# Subscriptions
+
+@docs observe, observeMany, onSize
+
+-}
+
+
+foreign import javascript "external/observer.js" as ObserverFFI
+
+import Dict exposing (Dict)
+import Json.Decode
+import Json.Encode
+import Platform
+import Process
+import Task exposing (Task)
+
+
+
+-- TYPES
+
+
+{-| Configuration for observing an element's size changes. -}
+type alias Config msg =
+    { id : String
+    , box : BoxModel
+    , onResize : ResizeEntry -> msg
+    }
+
+
+{-| Which CSS box model to observe.
+
+- `ContentBox` -- The content area (inside padding). This is the default.
+- `BorderBox` -- The border area (includes padding and border, excludes margin).
+- `DevicePixelContentBox` -- The content area in device pixels (for canvas rendering).
+-}
+type BoxModel
+    = ContentBox
+    | BorderBox
+    | DevicePixelContentBox
+
+
+{-| A resize observation entry for a single element. -}
+type alias ResizeEntry =
+    { id : String
+    , contentBoxSize : BoxSize
+    , borderBoxSize : BoxSize
+    , devicePixelContentBoxSize : Maybe BoxSize
+    , contentRect : Rect
+    }
+
+
+{-| Size of a box in a specific direction.
+
+Uses inline/block instead of width/height to be writing-mode aware.
+For horizontal writing modes: inline = width, block = height.
+-}
+type alias BoxSize =
+    { inlineSize : Float
+    , blockSize : Float
+    }
+
+
+{-| A rectangle with position and dimensions. -}
+type alias Rect =
+    { x : Float
+    , y : Float
+    , width : Float
+    , height : Float
+    , top : Float
+    , right : Float
+    , bottom : Float
+    , left : Float
+    }
+
+
+
+-- SUBSCRIPTIONS
+
+
+{-| Subscribe to size changes on an element.
+
+The element is identified by its DOM ID. The `onResize` message is
+dispatched whenever the element's size changes.
+
+    subscriptions : Model -> Sub Msg
+    subscriptions model =
+        Observer.Resize.observe
+            { id = "chart-container"
+            , box = Observer.Resize.ContentBox
+            , onResize = ChartContainerResized
+            }
+-}
+observe : Config msg -> Sub msg
+observe config =
+    subscription (Observe config.id config.box config.onResize)
+
+
+{-| Observe multiple elements with the same box model and message constructor.
+
+More efficient than multiple `observe` calls when tracking many elements
+with the same configuration.
+-}
+observeMany : List String -> BoxModel -> (ResizeEntry -> msg) -> Sub msg
+observeMany ids box onResize =
+    Sub.batch (List.map (\elemId -> observe { id = elemId, box = box, onResize = onResize }) ids)
+
+
+{-| Simple width/height tracking for an element.
+
+Convenience wrapper that extracts width and height from the content box
+and passes them to your message constructor.
+
+    subscriptions model =
+        Observer.Resize.onSize "my-element" MyElementResized
+-}
+onSize : String -> (Float -> Float -> msg) -> Sub msg
+onSize elemId toMsg =
+    observe
+        { id = elemId
+        , box = ContentBox
+        , onResize = \entry -> toMsg entry.contentBoxSize.inlineSize entry.contentBoxSize.blockSize
+        }
+
+
+
+-- HELPERS
+
+
+{-| Convert a BoxModel to the string identifier used by the FFI layer. -}
+boxModelToString : BoxModel -> String
+boxModelToString box =
+    case box of
+        ContentBox ->
+            "content-box"
+
+        BorderBox ->
+            "border-box"
+
+        DevicePixelContentBox ->
+            "device-pixel-content-box"
+
+
+
+-- EFFECT MANAGER INTERNALS
+
+
+type MySub msg
+    = Observe String BoxModel (ResizeEntry -> msg)
+
+
+subMap : (a -> b) -> MySub a -> MySub b
+subMap func (Observe elemId box onResize) =
+    Observe elemId box (func << onResize)
+
+
+
+-- STATE
+
+
+type alias State msg =
+    { observations : Dict String (ObservationState msg)
+    }
+
+
+type alias ObservationState msg =
+    { handle : Json.Decode.Value
+    , onResize : ResizeEntry -> msg
+    }
+
+
+type SelfMsg
+    = GotResize ResizeEntry
+
+
+
+-- INIT
+
+
+init : Task Never (State msg)
+init =
+    Task.succeed { observations = Dict.empty }
+
+
+
+-- ON EFFECTS
+
+
+onEffects : Platform.Router msg SelfMsg -> List (MySub msg) -> State msg -> Task Never (State msg)
+onEffects router subs state =
+    let
+        activeSubs =
+            collectSubs subs
+
+        currentIds =
+            Dict.keys state.observations
+
+        activeIds =
+            Dict.keys activeSubs
+
+        toStop =
+            List.filter (\elemId -> not (Dict.member elemId activeSubs)) currentIds
+
+        toStart =
+            List.filter (\elemId -> not (Dict.member elemId state.observations)) activeIds
+
+        toUpdate =
+            List.filter (\elemId -> Dict.member elemId state.observations) activeIds
+    in
+    stopObservations toStop state
+        |> Task.andThen (startObservations router activeSubs toStart)
+        |> Task.andThen (updateCallbacks activeSubs toUpdate)
+
+
+collectSubs : List (MySub msg) -> Dict String (MySub msg)
+collectSubs subs =
+    List.foldl addSub Dict.empty subs
+
+
+addSub : MySub msg -> Dict String (MySub msg) -> Dict String (MySub msg)
+addSub sub dict =
+    case sub of
+        Observe elemId _ _ ->
+            Dict.insert elemId sub dict
+
+
+stopObservations : List String -> State msg -> Task Never (State msg)
+stopObservations ids state =
+    case ids of
+        [] ->
+            Task.succeed state
+
+        elemId :: rest ->
+            stopOne elemId state
+                |> Task.andThen (stopObservations rest)
+
+
+stopOne : String -> State msg -> Task Never (State msg)
+stopOne elemId state =
+    case Dict.get elemId state.observations of
+        Nothing ->
+            Task.succeed state
+
+        Just obs ->
+            ObserverFFI.unobserveResize obs.handle
+                |> Task.andThen (\_ -> Task.succeed { state | observations = Dict.remove elemId state.observations })
+
+
+startObservations : Platform.Router msg SelfMsg -> Dict String (MySub msg) -> List String -> State msg -> Task Never (State msg)
+startObservations router activeSubs ids state =
+    case ids of
+        [] ->
+            Task.succeed state
+
+        elemId :: rest ->
+            case Dict.get elemId activeSubs of
+                Nothing ->
+                    startObservations router activeSubs rest state
+
+                Just (Observe _ box onResize) ->
+                    startOne router elemId box onResize state
+                        |> Task.andThen (startObservations router activeSubs rest)
+
+
+startOne : Platform.Router msg SelfMsg -> String -> BoxModel -> (ResizeEntry -> msg) -> State msg -> Task Never (State msg)
+startOne router elemId box onResize state =
+    let
+        sendSelf event =
+            Platform.sendToSelf router (decodeSelfEvent event)
+
+        boxStr =
+            boxModelToString box
+    in
+    ObserverFFI.observeResize elemId boxStr sendSelf
+        |> Task.andThen (finishStart elemId onResize state)
+
+
+finishStart : String -> (ResizeEntry -> msg) -> State msg -> Json.Decode.Value -> Task Never (State msg)
+finishStart elemId onResize state handle =
+    let
+        obs =
+            { handle = handle
+            , onResize = onResize
+            }
+    in
+    Task.succeed { state | observations = Dict.insert elemId obs state.observations }
+
+
+updateCallbacks : Dict String (MySub msg) -> List String -> State msg -> Task Never (State msg)
+updateCallbacks activeSubs ids state =
+    case ids of
+        [] ->
+            Task.succeed state
+
+        elemId :: rest ->
+            let
+                updatedState =
+                    case ( Dict.get elemId activeSubs, Dict.get elemId state.observations ) of
+                        ( Just (Observe _ _ onResize), Just obs ) ->
+                            { state
+                                | observations =
+                                    Dict.insert elemId
+                                        { obs | onResize = onResize }
+                                        state.observations
+                            }
+
+                        _ ->
+                            state
+            in
+            updateCallbacks activeSubs rest updatedState
+
+
+decodeSelfEvent : Json.Decode.Value -> SelfMsg
+decodeSelfEvent eventValue =
+    case ObserverFFI.decodeSelfMsg selfMsgDecoder eventValue of
+        Just msg ->
+            msg
+
+        Nothing ->
+            GotResize emptyResizeEntry
+
+
+selfMsgDecoder : Json.Decode.Decoder SelfMsg
+selfMsgDecoder =
+    Json.Decode.field "$" Json.Decode.string
+        |> Json.Decode.andThen decodeSelfMsgByType
+
+
+decodeSelfMsgByType : String -> Json.Decode.Decoder SelfMsg
+decodeSelfMsgByType msgType =
+    case msgType of
+        "Resize" ->
+            Json.Decode.field "a" decodeResizeEntry
+                |> Json.Decode.map GotResize
+
+        _ ->
+            Json.Decode.fail ("Unknown self message type: " ++ msgType)
+
+
+decodeResizeEntry : Json.Decode.Decoder ResizeEntry
+decodeResizeEntry =
+    Json.Decode.map5 ResizeEntry
+        (Json.Decode.field "id" Json.Decode.string)
+        (Json.Decode.field "contentBoxSize" decodeBoxSize)
+        (Json.Decode.field "borderBoxSize" decodeBoxSize)
+        (Json.Decode.field "devicePixelContentBoxSize" (Json.Decode.nullable decodeBoxSize))
+        (Json.Decode.field "contentRect" decodeRect)
+
+
+decodeBoxSize : Json.Decode.Decoder BoxSize
+decodeBoxSize =
+    Json.Decode.map2 BoxSize
+        (Json.Decode.field "inlineSize" Json.Decode.float)
+        (Json.Decode.field "blockSize" Json.Decode.float)
+
+
+decodeRect : Json.Decode.Decoder Rect
+decodeRect =
+    Json.Decode.map8 Rect
+        (Json.Decode.field "x" Json.Decode.float)
+        (Json.Decode.field "y" Json.Decode.float)
+        (Json.Decode.field "width" Json.Decode.float)
+        (Json.Decode.field "height" Json.Decode.float)
+        (Json.Decode.field "top" Json.Decode.float)
+        (Json.Decode.field "right" Json.Decode.float)
+        (Json.Decode.field "bottom" Json.Decode.float)
+        (Json.Decode.field "left" Json.Decode.float)
+
+
+emptyResizeEntry : ResizeEntry
+emptyResizeEntry =
+    { id = ""
+    , contentBoxSize = { inlineSize = 0, blockSize = 0 }
+    , borderBoxSize = { inlineSize = 0, blockSize = 0 }
+    , devicePixelContentBoxSize = Nothing
+    , contentRect = emptyRect
+    }
+
+
+emptyRect : Rect
+emptyRect =
+    { x = 0
+    , y = 0
+    , width = 0
+    , height = 0
+    , top = 0
+    , right = 0
+    , bottom = 0
+    , left = 0
+    }
+
+
+
+-- ON SELF MSG
+
+
+onSelfMsg : Platform.Router msg SelfMsg -> SelfMsg -> State msg -> Task Never (State msg)
+onSelfMsg router selfMsg state =
+    case selfMsg of
+        GotResize entry ->
+            handleResize router entry state
+
+
+handleResize : Platform.Router msg SelfMsg -> ResizeEntry -> State msg -> Task Never (State msg)
+handleResize router entry state =
+    case Dict.get entry.id state.observations of
+        Nothing ->
+            Task.succeed state
+
+        Just obs ->
+            Platform.sendToApp router (obs.onResize entry)
+                |> Task.andThen (\_ -> Task.succeed state)

@@ -1,0 +1,497 @@
+effect module Observer.Intersection where { subscription = MySub } exposing
+    ( Config
+    , Root(..)
+    , RootMargin
+    , Entry
+    , Rect
+    , observe
+    , observeMany
+    , onVisible
+    , defaultConfig
+    , noMargin
+    , uniformMargin
+    , marginToString
+    , rootToString
+    , MySub(..)
+    , subMap
+    )
+
+
+{-| Subscribe to intersection (visibility) changes on DOM elements.
+
+Uses the browser's IntersectionObserver API to efficiently detect when
+elements enter or leave the viewport (or a specified ancestor container).
+
+Common use cases include lazy loading, infinite scroll, scroll-triggered
+animations, and visibility-based analytics tracking.
+
+Elements are identified by their DOM ID, which must match an element
+rendered by your view function via `Html.Attributes.id`.
+
+
+# Configuration
+
+@docs Config, Root, RootMargin, noMargin, uniformMargin, defaultConfig
+
+
+# Observation Results
+
+@docs Entry, Rect
+
+
+# Subscriptions
+
+@docs observe, observeMany, onVisible
+
+-}
+
+
+foreign import javascript "external/observer.js" as ObserverFFI
+
+import Dict exposing (Dict)
+import Json.Decode
+import Json.Encode
+import Platform
+import Process
+import Task exposing (Task)
+
+
+
+-- TYPES
+
+
+{-| Configuration for observing an element's intersection with the viewport
+or a specified root element.
+-}
+type alias Config msg =
+    { id : String
+    , threshold : List Float
+    , rootMargin : RootMargin
+    , root : Root
+    , onEntry : Entry -> msg
+    }
+
+
+{-| The root element against which intersection is computed. -}
+type Root
+    = Viewport
+    | ElementById String
+
+
+{-| Margin around the root element that expands or shrinks the intersection area.
+
+Values are in pixels. Positive values grow the root bounds (triggering
+intersection earlier), negative values shrink them.
+-}
+type alias RootMargin =
+    { top : Float
+    , right : Float
+    , bottom : Float
+    , left : Float
+    }
+
+
+{-| No root margin (all sides zero). -}
+noMargin : RootMargin
+noMargin =
+    { top = 0, right = 0, bottom = 0, left = 0 }
+
+
+{-| Uniform margin on all sides. -}
+uniformMargin : Float -> RootMargin
+uniformMargin px =
+    { top = px, right = px, bottom = px, left = px }
+
+
+{-| An intersection observation entry for a single element. -}
+type alias Entry =
+    { id : String
+    , isIntersecting : Bool
+    , intersectionRatio : Float
+    , boundingClientRect : Rect
+    , intersectionRect : Rect
+    , rootBounds : Maybe Rect
+    , time : Float
+    }
+
+
+{-| A rectangle with position and dimensions (DOMRectReadOnly equivalent). -}
+type alias Rect =
+    { x : Float
+    , y : Float
+    , width : Float
+    , height : Float
+    , top : Float
+    , right : Float
+    , bottom : Float
+    , left : Float
+    }
+
+
+
+-- SUBSCRIPTIONS
+
+
+{-| Subscribe to intersection changes on an element.
+
+The element is identified by its DOM ID. When the element crosses any of
+the configured thresholds, the `onEntry` message is dispatched.
+
+When the subscription is removed (e.g., because the model state changes
+and `subscriptions` no longer includes this observer), the underlying
+IntersectionObserver is automatically disconnected.
+
+    subscriptions : Model -> Sub Msg
+    subscriptions model =
+        Observer.Intersection.observe
+            { id = "hero-image"
+            , threshold = [ 0, 0.5, 1 ]
+            , rootMargin = Observer.Intersection.noMargin
+            , root = Observer.Intersection.Viewport
+            , onEntry = HeroVisibilityChanged
+            }
+-}
+observe : Config msg -> Sub msg
+observe config =
+    subscription (Observe config.id config.threshold config.rootMargin config.root config.onEntry)
+
+
+{-| Observe multiple elements with the same configuration.
+
+More efficient than multiple `observe` calls because the browser creates
+a single IntersectionObserver for all targets sharing the same config.
+-}
+observeMany : List String -> { threshold : List Float, rootMargin : RootMargin, root : Root, onEntry : Entry -> msg } -> Sub msg
+observeMany ids config =
+    Sub.batch (List.map (\elemId -> observe { id = elemId, threshold = config.threshold, rootMargin = config.rootMargin, root = config.root, onEntry = config.onEntry }) ids)
+
+
+{-| Simple visibility detection: fires when visibility state changes.
+
+Convenience wrapper that uses threshold [0] and produces a Bool message
+indicating whether the element is currently intersecting.
+-}
+onVisible : String -> (Bool -> msg) -> Sub msg
+onVisible elemId toMsg =
+    observe
+        { id = elemId
+        , threshold = [ 0 ]
+        , rootMargin = noMargin
+        , root = Viewport
+        , onEntry = \entry -> toMsg entry.isIntersecting
+        }
+
+
+{-| Default config with sensible defaults (viewport root, no margin, threshold [0]).
+
+Provide the element ID and message constructor; everything else is defaulted.
+-}
+defaultConfig : String -> (Entry -> msg) -> Config msg
+defaultConfig elemId onEntry =
+    { id = elemId
+    , threshold = [ 0 ]
+    , rootMargin = noMargin
+    , root = Viewport
+    , onEntry = onEntry
+    }
+
+
+
+-- HELPERS
+
+
+{-| Convert a RootMargin to a CSS margin string for the browser API. -}
+marginToString : RootMargin -> String
+marginToString m =
+    String.fromFloat m.top ++ "px "
+        ++ String.fromFloat m.right ++ "px "
+        ++ String.fromFloat m.bottom ++ "px "
+        ++ String.fromFloat m.left ++ "px"
+
+
+{-| Convert a Root to a string ID for the FFI layer.
+Returns empty string for Viewport. -}
+rootToString : Root -> String
+rootToString root =
+    case root of
+        Viewport ->
+            ""
+
+        ElementById elemId ->
+            elemId
+
+
+
+-- EFFECT MANAGER INTERNALS
+
+
+type MySub msg
+    = Observe String (List Float) RootMargin Root (Entry -> msg)
+
+
+subMap : (a -> b) -> MySub a -> MySub b
+subMap func (Observe elemId threshold rootMargin root onEntry) =
+    Observe elemId threshold rootMargin root (func << onEntry)
+
+
+
+-- STATE
+
+
+type alias State msg =
+    { observations : Dict String (ObservationState msg)
+    }
+
+
+type alias ObservationState msg =
+    { handle : Json.Decode.Value
+    , onEntry : Entry -> msg
+    }
+
+
+type SelfMsg
+    = GotIntersection Entry
+
+
+
+-- INIT
+
+
+init : Task Never (State msg)
+init =
+    Task.succeed { observations = Dict.empty }
+
+
+
+-- ON EFFECTS
+
+
+onEffects : Platform.Router msg SelfMsg -> List (MySub msg) -> State msg -> Task Never (State msg)
+onEffects router subs state =
+    let
+        activeSubs =
+            collectSubs subs
+
+        currentIds =
+            Dict.keys state.observations
+
+        activeIds =
+            Dict.keys activeSubs
+
+        toStop =
+            List.filter (\elemId -> not (Dict.member elemId activeSubs)) currentIds
+
+        toStart =
+            List.filter (\elemId -> not (Dict.member elemId state.observations)) activeIds
+
+        toUpdate =
+            List.filter (\elemId -> Dict.member elemId state.observations) activeIds
+    in
+    stopObservations toStop state
+        |> Task.andThen (startObservations router activeSubs toStart)
+        |> Task.andThen (updateCallbacks activeSubs toUpdate)
+
+
+collectSubs : List (MySub msg) -> Dict String (MySub msg)
+collectSubs subs =
+    List.foldl addSub Dict.empty subs
+
+
+addSub : MySub msg -> Dict String (MySub msg) -> Dict String (MySub msg)
+addSub sub dict =
+    case sub of
+        Observe elemId _ _ _ _ ->
+            Dict.insert elemId sub dict
+
+
+stopObservations : List String -> State msg -> Task Never (State msg)
+stopObservations ids state =
+    case ids of
+        [] ->
+            Task.succeed state
+
+        elemId :: rest ->
+            stopOne elemId state
+                |> Task.andThen (stopObservations rest)
+
+
+stopOne : String -> State msg -> Task Never (State msg)
+stopOne elemId state =
+    case Dict.get elemId state.observations of
+        Nothing ->
+            Task.succeed state
+
+        Just obs ->
+            ObserverFFI.unobserveIntersection obs.handle
+                |> Task.andThen (\_ -> Task.succeed { state | observations = Dict.remove elemId state.observations })
+
+
+startObservations : Platform.Router msg SelfMsg -> Dict String (MySub msg) -> List String -> State msg -> Task Never (State msg)
+startObservations router activeSubs ids state =
+    case ids of
+        [] ->
+            Task.succeed state
+
+        elemId :: rest ->
+            case Dict.get elemId activeSubs of
+                Nothing ->
+                    startObservations router activeSubs rest state
+
+                Just (Observe _ threshold rootMargin root onEntry) ->
+                    startOne router elemId threshold rootMargin root onEntry state
+                        |> Task.andThen (startObservations router activeSubs rest)
+
+
+startOne : Platform.Router msg SelfMsg -> String -> List Float -> RootMargin -> Root -> (Entry -> msg) -> State msg -> Task Never (State msg)
+startOne router elemId threshold rootMargin root onEntry state =
+    let
+        sendSelf event =
+            Platform.sendToSelf router (decodeSelfEvent event)
+
+        rootId =
+            rootToString root
+
+        marginStr =
+            marginToString rootMargin
+    in
+    ObserverFFI.observeIntersection elemId rootId marginStr threshold sendSelf
+        |> Task.andThen (finishStart elemId onEntry state)
+
+
+finishStart : String -> (Entry -> msg) -> State msg -> Json.Decode.Value -> Task Never (State msg)
+finishStart elemId onEntry state handle =
+    let
+        obs =
+            { handle = handle
+            , onEntry = onEntry
+            }
+    in
+    Task.succeed { state | observations = Dict.insert elemId obs state.observations }
+
+
+updateCallbacks : Dict String (MySub msg) -> List String -> State msg -> Task Never (State msg)
+updateCallbacks activeSubs ids state =
+    case ids of
+        [] ->
+            Task.succeed state
+
+        elemId :: rest ->
+            let
+                updatedState =
+                    case ( Dict.get elemId activeSubs, Dict.get elemId state.observations ) of
+                        ( Just (Observe _ _ _ _ onEntry), Just obs ) ->
+                            { state
+                                | observations =
+                                    Dict.insert elemId
+                                        { obs | onEntry = onEntry }
+                                        state.observations
+                            }
+
+                        _ ->
+                            state
+            in
+            updateCallbacks activeSubs rest updatedState
+
+
+decodeSelfEvent : Json.Decode.Value -> SelfMsg
+decodeSelfEvent eventValue =
+    case ObserverFFI.decodeSelfMsg selfMsgDecoder eventValue of
+        Just msg ->
+            msg
+
+        Nothing ->
+            GotIntersection emptyEntry
+
+
+selfMsgDecoder : Json.Decode.Decoder SelfMsg
+selfMsgDecoder =
+    Json.Decode.field "$" Json.Decode.string
+        |> Json.Decode.andThen decodeSelfMsgByType
+
+
+decodeSelfMsgByType : String -> Json.Decode.Decoder SelfMsg
+decodeSelfMsgByType msgType =
+    case msgType of
+        "Intersection" ->
+            Json.Decode.field "a" decodeEntry
+                |> Json.Decode.map GotIntersection
+
+        _ ->
+            Json.Decode.fail ("Unknown self message type: " ++ msgType)
+
+
+decodeEntry : Json.Decode.Decoder Entry
+decodeEntry =
+    Json.Decode.succeed Entry
+        |> andMap (Json.Decode.field "id" Json.Decode.string)
+        |> andMap (Json.Decode.field "isIntersecting" Json.Decode.bool)
+        |> andMap (Json.Decode.field "intersectionRatio" Json.Decode.float)
+        |> andMap (Json.Decode.field "boundingClientRect" decodeRect)
+        |> andMap (Json.Decode.field "intersectionRect" decodeRect)
+        |> andMap (Json.Decode.field "rootBounds" (Json.Decode.nullable decodeRect))
+        |> andMap (Json.Decode.field "time" Json.Decode.float)
+
+
+decodeRect : Json.Decode.Decoder Rect
+decodeRect =
+    Json.Decode.map8 Rect
+        (Json.Decode.field "x" Json.Decode.float)
+        (Json.Decode.field "y" Json.Decode.float)
+        (Json.Decode.field "width" Json.Decode.float)
+        (Json.Decode.field "height" Json.Decode.float)
+        (Json.Decode.field "top" Json.Decode.float)
+        (Json.Decode.field "right" Json.Decode.float)
+        (Json.Decode.field "bottom" Json.Decode.float)
+        (Json.Decode.field "left" Json.Decode.float)
+
+
+andMap : Json.Decode.Decoder a -> Json.Decode.Decoder (a -> b) -> Json.Decode.Decoder b
+andMap =
+    Json.Decode.map2 (|>)
+
+
+emptyEntry : Entry
+emptyEntry =
+    { id = ""
+    , isIntersecting = False
+    , intersectionRatio = 0
+    , boundingClientRect = emptyRect
+    , intersectionRect = emptyRect
+    , rootBounds = Nothing
+    , time = 0
+    }
+
+
+emptyRect : Rect
+emptyRect =
+    { x = 0
+    , y = 0
+    , width = 0
+    , height = 0
+    , top = 0
+    , right = 0
+    , bottom = 0
+    , left = 0
+    }
+
+
+
+-- ON SELF MSG
+
+
+onSelfMsg : Platform.Router msg SelfMsg -> SelfMsg -> State msg -> Task Never (State msg)
+onSelfMsg router selfMsg state =
+    case selfMsg of
+        GotIntersection entry ->
+            handleIntersection router entry state
+
+
+handleIntersection : Platform.Router msg SelfMsg -> Entry -> State msg -> Task Never (State msg)
+handleIntersection router entry state =
+    case Dict.get entry.id state.observations of
+        Nothing ->
+            Task.succeed state
+
+        Just obs ->
+            Platform.sendToApp router (obs.onEntry entry)
+                |> Task.andThen (\_ -> Task.succeed state)
