@@ -1,0 +1,152 @@
+module Main exposing (main)
+
+{-| A Browser.document application that exercises both Observer.Intersection
+and Observer.Resize effect managers with real DOM elements.
+
+By rendering actual HTML elements with matching IDs, the IntersectionObserver
+and ResizeObserver APIs fire their callbacks, exercising the full effect manager
+lifecycle including onSelfMsg, handleIntersection/handleResize, decodeSelfEvent,
+decodeSelfMsgByType, and makeSendSelf.
+
+Subscription changes at each step exercise different effect manager paths:
+- Step 0-1: subscribe to many observers (exercises startObservations, startOne)
+- Step 2-3: change subscription set (exercises stopOne and updateCallbacks)
+- Step 4+: unsubscribe from all (exercises stopObservations with all remaining)
+-}
+
+import Browser
+import Html exposing (Html, div, text)
+import Html.Attributes exposing (id, style)
+import Observer.Intersection as Intersection exposing (Root(..))
+import Observer.Resize as Resize exposing (BoxModel(..))
+import Process
+import Task
+
+
+type alias Model =
+    { step : Int
+    , intersectionFired : Bool
+    , resizeFired : Bool
+    }
+
+
+type Msg
+    = GotIntersection Intersection.Entry
+    | GotResize Resize.ResizeEntry
+    | GotVisible Bool
+    | GotSize Float Float
+    | Tick
+
+
+main : Program () Model Msg
+main =
+    Browser.document
+        { init = init
+        , update = update
+        , subscriptions = subscriptions
+        , view = view
+        }
+
+
+init : () -> ( Model, Cmd Msg )
+init _ =
+    ( Model 0 False False
+    , scheduleTick
+    )
+
+
+scheduleTick : Cmd Msg
+scheduleTick =
+    Task.perform toTick (Process.sleep 500)
+
+
+toTick : () -> Msg
+toTick _ =
+    Tick
+
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        GotIntersection _ ->
+            ( { model | intersectionFired = True, step = model.step + 1 }
+            , Cmd.none
+            )
+
+        GotResize _ ->
+            ( { model | resizeFired = True, step = model.step + 1 }
+            , Cmd.none
+            )
+
+        GotVisible _ ->
+            ( { model | step = model.step + 1 }, Cmd.none )
+
+        GotSize _ _ ->
+            ( { model | step = model.step + 1 }, Cmd.none )
+
+        Tick ->
+            ( { model | step = model.step + 1 }, scheduleTick )
+
+
+view : Model -> Browser.Document Msg
+view model =
+    { title = "Observer Test"
+    , body =
+        [ div []
+            [ div [ id "test-target", style "width" "100px", style "height" "100px", style "background" "red" ] [ text "intersection" ]
+            , div [ id "obs-a", style "width" "50px", style "height" "50px", style "background" "blue" ] [ text "a" ]
+            , div [ id "obs-b", style "width" "50px", style "height" "50px", style "background" "green" ] [ text "b" ]
+            , div [ id "visible-target", style "width" "50px", style "height" "50px" ] [ text "visible" ]
+            , div [ id "resize-target", style "width" "200px", style "height" "150px", style "background" "yellow" ] [ text "resize" ]
+            , div [ id "resize-a", style "width" "100px", style "height" "75px" ] [ text "ra" ]
+            , div [ id "resize-b", style "width" "100px", style "height" "75px" ] [ text "rb" ]
+            , div [ id "size-target", style "width" "300px", style "height" "200px" ] [ text "size" ]
+            ]
+        ]
+    }
+
+
+subscriptions : Model -> Sub Msg
+subscriptions model =
+    if model.step < 3 then
+        Sub.batch
+            [ Intersection.observe
+                { id = "test-target"
+                , threshold = [ 0, 0.5, 1.0 ]
+                , rootMargin = Intersection.uniformMargin 10
+                , root = Viewport
+                , onEntry = GotIntersection
+                }
+            , Intersection.observeMany
+                [ "obs-a", "obs-b" ]
+                { threshold = [ 0 ]
+                , rootMargin = Intersection.noMargin
+                , root = Viewport
+                , onEntry = GotIntersection
+                }
+            , Intersection.onVisible "visible-target" GotVisible
+            , Resize.observe
+                { id = "resize-target"
+                , box = ContentBox
+                , onResize = GotResize
+                }
+            , Resize.observeMany [ "resize-a", "resize-b" ] BorderBox GotResize
+            , Resize.onSize "size-target" GotSize
+            ]
+    else if model.step < 6 then
+        Sub.batch
+            [ Intersection.observe
+                { id = "test-target"
+                , threshold = [ 0 ]
+                , rootMargin = Intersection.noMargin
+                , root = Viewport
+                , onEntry = GotIntersection
+                }
+            , Resize.observe
+                { id = "resize-target"
+                , box = BorderBox
+                , onResize = GotResize
+                }
+            ]
+    else
+        Sub.none

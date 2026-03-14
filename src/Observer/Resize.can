@@ -4,10 +4,16 @@ effect module Observer.Resize where { subscription = MySub } exposing
     , ResizeEntry
     , BoxSize
     , Rect
+    , SelfMsg(..)
     , observe
     , observeMany
     , onSize
     , boxModelToString
+    , entryToSize
+    , selfMsgDecoder
+    , decodeSelfEvent
+    , emptyResizeEntry
+    , emptyRect
     , MySub(..)
     , subMap
     )
@@ -139,7 +145,12 @@ with the same configuration.
 -}
 observeMany : List String -> BoxModel -> (ResizeEntry -> msg) -> Sub msg
 observeMany ids box onResize =
-    Sub.batch (List.map (\elemId -> observe { id = elemId, box = box, onResize = onResize }) ids)
+    Sub.batch (List.map (observeOneFromConfig box onResize) ids)
+
+
+observeOneFromConfig : BoxModel -> (ResizeEntry -> msg) -> String -> Sub msg
+observeOneFromConfig box onResize elemId =
+    observe { id = elemId, box = box, onResize = onResize }
 
 
 {-| Simple width/height tracking for an element.
@@ -155,8 +166,13 @@ onSize elemId toMsg =
     observe
         { id = elemId
         , box = ContentBox
-        , onResize = \entry -> toMsg entry.contentBoxSize.inlineSize entry.contentBoxSize.blockSize
+        , onResize = entryToSize toMsg
         }
+
+
+entryToSize : (Float -> Float -> msg) -> ResizeEntry -> msg
+entryToSize toMsg entry =
+    toMsg entry.contentBoxSize.inlineSize entry.contentBoxSize.blockSize
 
 
 
@@ -215,7 +231,7 @@ type SelfMsg
 
 init : Task Never (State msg)
 init =
-    Task.succeed { observations = Dict.empty }
+    Task.succeed (State Dict.empty)
 
 
 
@@ -235,17 +251,27 @@ onEffects router subs state =
             Dict.keys activeSubs
 
         toStop =
-            List.filter (\elemId -> not (Dict.member elemId activeSubs)) currentIds
+            List.filter (isNotInDict activeSubs) currentIds
 
         toStart =
-            List.filter (\elemId -> not (Dict.member elemId state.observations)) activeIds
+            List.filter (isNotInDict state.observations) activeIds
 
         toUpdate =
-            List.filter (\elemId -> Dict.member elemId state.observations) activeIds
+            List.filter (isInDict state.observations) activeIds
     in
     stopObservations toStop state
         |> Task.andThen (startObservations router activeSubs toStart)
         |> Task.andThen (updateCallbacks activeSubs toUpdate)
+
+
+isNotInDict : Dict String a -> String -> Bool
+isNotInDict dict key =
+    not (Dict.member key dict)
+
+
+isInDict : Dict String a -> String -> Bool
+isInDict dict key =
+    Dict.member key dict
 
 
 collectSubs : List (MySub msg) -> Dict String (MySub msg)
@@ -300,26 +326,18 @@ startObservations router activeSubs ids state =
 
 startOne : Platform.Router msg SelfMsg -> String -> BoxModel -> (ResizeEntry -> msg) -> State msg -> Task Never (State msg)
 startOne router elemId box onResize state =
-    let
-        sendSelf event =
-            Platform.sendToSelf router (decodeSelfEvent event)
-
-        boxStr =
-            boxModelToString box
-    in
-    ObserverFFI.observeResize elemId boxStr sendSelf
+    ObserverFFI.observeResize elemId (boxModelToString box) (makeSendSelf router)
         |> Task.andThen (finishStart elemId onResize state)
+
+
+makeSendSelf : Platform.Router msg SelfMsg -> Json.Decode.Value -> Task Never ()
+makeSendSelf router event =
+    Platform.sendToSelf router (decodeSelfEvent event)
 
 
 finishStart : String -> (ResizeEntry -> msg) -> State msg -> Json.Decode.Value -> Task Never (State msg)
 finishStart elemId onResize state handle =
-    let
-        obs =
-            { handle = handle
-            , onResize = onResize
-            }
-    in
-    Task.succeed { state | observations = Dict.insert elemId obs state.observations }
+    Task.succeed { state | observations = Dict.insert elemId (ObservationState handle onResize) state.observations }
 
 
 updateCallbacks : Dict String (MySub msg) -> List String -> State msg -> Task Never (State msg)

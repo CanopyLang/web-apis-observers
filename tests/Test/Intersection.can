@@ -1,0 +1,536 @@
+module Test.Intersection exposing (main, tests)
+
+import Basics exposing (..)
+import Json.Decode
+import Json.Encode
+import List
+import Maybe exposing (Maybe(..))
+import Result exposing (Result(..))
+import Test exposing (..)
+import Expect
+import Observer.Intersection as Intersection exposing
+    ( Config, Root(..), RootMargin, Entry, Rect
+    , SelfMsg(..)
+    , noMargin, uniformMargin, defaultConfig
+    , marginToString, rootToString, entryToVisible
+    , selfMsgDecoder, emptyEntry, emptyRect
+    , MySub(..), subMap
+    )
+
+
+main : Test
+main =
+    tests
+
+
+tests : Test
+tests =
+    describe "Observer.Intersection"
+        [ noMarginTests
+        , uniformMarginTests
+        , marginToStringTests
+        , rootToStringTests
+        , defaultConfigTests
+        , entryTests
+        , rectTests
+        , subMapTests
+        , positionalConstructorTests
+        , entryToVisibleTests
+        , decoderTests
+        , emptyValueTests
+        ]
+
+
+
+-- NO MARGIN
+
+
+noMarginTests : Test
+noMarginTests =
+    describe "noMargin"
+        [ test "top is zero" <|
+            \() ->
+                noMargin.top |> Expect.equal 0
+        , test "right is zero" <|
+            \() ->
+                noMargin.right |> Expect.equal 0
+        , test "bottom is zero" <|
+            \() ->
+                noMargin.bottom |> Expect.equal 0
+        , test "left is zero" <|
+            \() ->
+                noMargin.left |> Expect.equal 0
+        ]
+
+
+
+-- UNIFORM MARGIN
+
+
+uniformMarginTests : Test
+uniformMarginTests =
+    describe "uniformMargin"
+        [ test "positive value top and right" <|
+            \() ->
+                let m = uniformMargin 50 in
+                ( m.top, m.right ) |> Expect.equal ( 50, 50 )
+        , test "positive value bottom and left" <|
+            \() ->
+                let m = uniformMargin 50 in
+                ( m.bottom, m.left ) |> Expect.equal ( 50, 50 )
+        , test "zero value top and right" <|
+            \() ->
+                let m = uniformMargin 0 in
+                ( m.top, m.right ) |> Expect.equal ( 0, 0 )
+        , test "zero value bottom and left" <|
+            \() ->
+                let m = uniformMargin 0 in
+                ( m.bottom, m.left ) |> Expect.equal ( 0, 0 )
+        , test "negative value top and right" <|
+            \() ->
+                let m = uniformMargin -10 in
+                ( m.top, m.right ) |> Expect.equal ( -10, -10 )
+        , test "negative value bottom and left" <|
+            \() ->
+                let m = uniformMargin -10 in
+                ( m.bottom, m.left ) |> Expect.equal ( -10, -10 )
+        , test "large value" <|
+            \() ->
+                (uniformMargin 1000).top |> Expect.equal 1000
+        , test "fractional value" <|
+            \() ->
+                (uniformMargin 10.5).top |> Expect.equal 10.5
+        ]
+
+
+
+-- MARGIN TO STRING
+
+
+marginToStringTests : Test
+marginToStringTests =
+    describe "marginToString"
+        [ test "no margin" <|
+            \() ->
+                marginToString noMargin
+                    |> Expect.equal "0px 0px 0px 0px"
+        , test "uniform 100" <|
+            \() ->
+                marginToString (uniformMargin 100)
+                    |> Expect.equal "100px 100px 100px 100px"
+        , test "asymmetric" <|
+            \() ->
+                marginToString { top = 10, right = 20, bottom = 30, left = 40 }
+                    |> Expect.equal "10px 20px 30px 40px"
+        , test "negative values" <|
+            \() ->
+                marginToString { top = -5, right = 0, bottom = -15, left = 0 }
+                    |> Expect.equal "-5px 0px -15px 0px"
+        , test "fractional values" <|
+            \() ->
+                marginToString { top = 10.5, right = 20.5, bottom = 30.5, left = 40.5 }
+                    |> Expect.equal "10.5px 20.5px 30.5px 40.5px"
+        ]
+
+
+
+-- ROOT TO STRING
+
+
+rootToStringTests : Test
+rootToStringTests =
+    describe "rootToString"
+        [ test "Viewport is empty string" <|
+            \() ->
+                rootToString Viewport
+                    |> Expect.equal ""
+        , test "ElementById returns id" <|
+            \() ->
+                rootToString (ElementById "scroll-container")
+                    |> Expect.equal "scroll-container"
+        , test "ElementById empty string" <|
+            \() ->
+                rootToString (ElementById "")
+                    |> Expect.equal ""
+        , test "ElementById with dashes" <|
+            \() ->
+                rootToString (ElementById "my-scroll-area")
+                    |> Expect.equal "my-scroll-area"
+        ]
+
+
+
+-- DEFAULT CONFIG
+
+
+defaultConfigTests : Test
+defaultConfigTests =
+    describe "defaultConfig"
+        [ test "uses provided id" <|
+            \() ->
+                (defaultConfig "my-element" identity).id
+                    |> Expect.equal "my-element"
+        , test "threshold is [0]" <|
+            \() ->
+                (defaultConfig "el" identity).threshold
+                    |> Expect.equal [ 0 ]
+        , test "rootMargin is noMargin" <|
+            \() ->
+                let
+                    config = defaultConfig "el" identity
+                in
+                ( config.rootMargin.top, config.rootMargin.right ) |> Expect.equal ( 0, 0 )
+        , test "root is Viewport" <|
+            \() ->
+                let
+                    isViewport r =
+                        case r of
+                            Viewport -> True
+                            ElementById _ -> False
+                in
+                isViewport (defaultConfig "el" identity).root
+                    |> Expect.equal True
+        , test "onEntry callback is set" <|
+            \() ->
+                let
+                    config = defaultConfig "el" (\e -> e.id)
+                    entry = makeEntry "test" True 0.5 Nothing 100
+                in
+                config.onEntry entry
+                    |> Expect.equal "test"
+        , test "empty id" <|
+            \() ->
+                (defaultConfig "" identity).id
+                    |> Expect.equal ""
+        ]
+
+
+
+-- ENTRY
+
+
+entryTests : Test
+entryTests =
+    describe "Entry"
+        [ test "id is accessible" <|
+            \() ->
+                (makeEntry "hero" True 0.75 Nothing 123).id
+                    |> Expect.equal "hero"
+        , test "isIntersecting true" <|
+            \() ->
+                (makeEntry "el" True 1.0 Nothing 0).isIntersecting
+                    |> Expect.equal True
+        , test "isIntersecting false" <|
+            \() ->
+                (makeEntry "el" False 0 Nothing 0).isIntersecting
+                    |> Expect.equal False
+        , test "intersectionRatio" <|
+            \() ->
+                (makeEntry "el" True 0.75 Nothing 0).intersectionRatio
+                    |> Expect.equal 0.75
+        , test "intersectionRatio zero" <|
+            \() ->
+                (makeEntry "el" False 0 Nothing 0).intersectionRatio
+                    |> Expect.equal 0
+        , test "intersectionRatio one" <|
+            \() ->
+                (makeEntry "el" True 1.0 Nothing 0).intersectionRatio
+                    |> Expect.equal 1.0
+        , test "rootBounds Just" <|
+            \() ->
+                let
+                    bounds = makeRect 0 0 800 600
+                    entry = makeEntry "el" False 0 (Just bounds) 0
+                in
+                case entry.rootBounds of
+                    Just r -> r.width |> Expect.equal 800
+                    Nothing -> Expect.fail "Expected Just"
+        , test "rootBounds Nothing" <|
+            \() ->
+                (makeEntry "el" False 0 Nothing 0).rootBounds
+                    |> Expect.equal Nothing
+        , test "time preserved" <|
+            \() ->
+                (makeEntry "el" False 0 Nothing 999.5).time
+                    |> Expect.equal 999.5
+        , test "boundingClientRect accessible" <|
+            \() ->
+                (makeEntry "el" False 0 Nothing 0).boundingClientRect.width
+                    |> Expect.equal 0
+        , test "intersectionRect accessible" <|
+            \() ->
+                (makeEntry "el" False 0 Nothing 0).intersectionRect.height
+                    |> Expect.equal 0
+        ]
+
+
+
+-- RECT
+
+
+rectTests : Test
+rectTests =
+    describe "Rect"
+        [ test "x and y" <|
+            \() ->
+                let r = makeRect 10 20 100 50 in
+                ( r.x, r.y ) |> Expect.equal ( 10, 20 )
+        , test "width and height" <|
+            \() ->
+                let r = makeRect 10 20 100 50 in
+                ( r.width, r.height ) |> Expect.equal ( 100, 50 )
+        , test "top and right" <|
+            \() ->
+                let r = makeRect 10 20 100 50 in
+                ( r.top, r.right ) |> Expect.equal ( 20, 110 )
+        , test "bottom and left" <|
+            \() ->
+                let r = makeRect 10 20 100 50 in
+                ( r.bottom, r.left ) |> Expect.equal ( 70, 10 )
+        , test "zero rect position" <|
+            \() ->
+                let r = makeRect 0 0 0 0 in
+                ( r.x, r.y ) |> Expect.equal ( 0, 0 )
+        , test "zero rect size" <|
+            \() ->
+                let r = makeRect 0 0 0 0 in
+                ( r.width, r.height ) |> Expect.equal ( 0, 0 )
+        , test "negative position" <|
+            \() ->
+                let r = makeRect -10 -20 50 30 in
+                ( r.x, r.y ) |> Expect.equal ( -10, -20 )
+        ]
+
+
+
+-- SUBMAP
+
+
+subMapTests : Test
+subMapTests =
+    describe "subMap"
+        [ test "maps callback result" <|
+            \() ->
+                let
+                    original = Observe "el" [ 0 ] noMargin Viewport (\e -> e.id)
+                    mapped = subMap String.toUpper original
+                    entry = makeEntry "test" True 0.5 Nothing 0
+                in
+                case mapped of
+                    Observe _ _ _ _ onEntry ->
+                        onEntry entry |> Expect.equal "TEST"
+        , test "preserves element id" <|
+            \() ->
+                case subMap identity (Observe "my-el" [ 0 ] noMargin Viewport identity) of
+                    Observe elemId _ _ _ _ ->
+                        elemId |> Expect.equal "my-el"
+        , test "preserves threshold" <|
+            \() ->
+                case subMap identity (Observe "el" [ 0, 0.5, 1.0 ] noMargin Viewport identity) of
+                    Observe _ threshold _ _ _ ->
+                        threshold |> Expect.equal [ 0, 0.5, 1.0 ]
+        , test "preserves root margin" <|
+            \() ->
+                let
+                    margin = { top = 10, right = 20, bottom = 30, left = 40 }
+                in
+                case subMap identity (Observe "el" [ 0 ] margin Viewport identity) of
+                    Observe _ _ rm _ _ ->
+                        rm.top |> Expect.equal 10
+        , test "preserves root" <|
+            \() ->
+                let
+                    isElement r =
+                        case r of
+                            ElementById _ -> True
+                            Viewport -> False
+                in
+                case subMap identity (Observe "el" [ 0 ] noMargin (ElementById "container") identity) of
+                    Observe _ _ _ root _ ->
+                        isElement root |> Expect.equal True
+        ]
+
+
+
+-- DECODER
+
+
+decoderTests : Test
+decoderTests =
+    describe "selfMsgDecoder"
+        [ test "decodes valid intersection message" <|
+            \() ->
+                let
+                    rectJson =
+                        Json.Encode.object
+                            [ ( "x", Json.Encode.float 0 )
+                            , ( "y", Json.Encode.float 0 )
+                            , ( "width", Json.Encode.float 100 )
+                            , ( "height", Json.Encode.float 50 )
+                            , ( "top", Json.Encode.float 0 )
+                            , ( "right", Json.Encode.float 100 )
+                            , ( "bottom", Json.Encode.float 50 )
+                            , ( "left", Json.Encode.float 0 )
+                            ]
+
+                    entryJson =
+                        Json.Encode.object
+                            [ ( "id", Json.Encode.string "test-el" )
+                            , ( "isIntersecting", Json.Encode.bool True )
+                            , ( "intersectionRatio", Json.Encode.float 0.75 )
+                            , ( "boundingClientRect", rectJson )
+                            , ( "intersectionRect", rectJson )
+                            , ( "rootBounds", Json.Encode.null )
+                            , ( "time", Json.Encode.float 123.456 )
+                            ]
+
+                    selfMsgJson =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Intersection" )
+                            , ( "a", entryJson )
+                            ]
+
+                    result =
+                        Json.Decode.decodeValue selfMsgDecoder selfMsgJson
+                in
+                case result of
+                    Ok (GotIntersection entry) ->
+                        ( entry.id, entry.isIntersecting, entry.intersectionRatio )
+                            |> Expect.equal ( "test-el", True, 0.75 )
+
+                    Err _ ->
+                        Expect.fail "Expected successful decode"
+        , test "fails on unknown message type" <|
+            \() ->
+                let
+                    selfMsgJson =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Unknown" )
+                            ]
+
+                    result =
+                        Json.Decode.decodeValue selfMsgDecoder selfMsgJson
+                in
+                case result of
+                    Ok _ ->
+                        Expect.fail "Expected decode failure"
+
+                    Err _ ->
+                        Expect.pass
+        ]
+
+
+emptyValueTests : Test
+emptyValueTests =
+    describe "empty values"
+        [ test "emptyEntry has empty id" <|
+            \() ->
+                emptyEntry.id |> Expect.equal ""
+        , test "emptyEntry is not intersecting" <|
+            \() ->
+                emptyEntry.isIntersecting |> Expect.equal False
+        , test "emptyEntry has zero ratio" <|
+            \() ->
+                emptyEntry.intersectionRatio |> Expect.equal 0
+        , test "emptyEntry has Nothing rootBounds" <|
+            \() ->
+                emptyEntry.rootBounds |> Expect.equal Nothing
+        , test "emptyRect has zero x" <|
+            \() ->
+                emptyRect.x |> Expect.equal 0
+        , test "emptyRect has zero width" <|
+            \() ->
+                emptyRect.width |> Expect.equal 0
+        ]
+
+
+-- ENTRY TO VISIBLE
+
+
+entryToVisibleTests : Test
+entryToVisibleTests =
+    describe "entryToVisible"
+        [ test "converts intersecting entry to True" <|
+            \() ->
+                let
+                    entry = makeEntry "el" True 1.0 Nothing 0
+                in
+                entryToVisible identity entry |> Expect.equal True
+        , test "converts non-intersecting entry to False" <|
+            \() ->
+                let
+                    entry = makeEntry "el" False 0 Nothing 0
+                in
+                entryToVisible identity entry |> Expect.equal False
+        , test "wraps result with provided function" <|
+            \() ->
+                let
+                    entry = makeEntry "el" True 0.5 Nothing 0
+                    toMsg visible =
+                        if visible then "visible" else "hidden"
+                in
+                entryToVisible toMsg entry |> Expect.equal "visible"
+        ]
+
+
+-- POSITIONAL CONSTRUCTORS
+
+
+positionalConstructorTests : Test
+positionalConstructorTests =
+    describe "positional constructors"
+        [ test "Config positional constructor" <|
+            \() ->
+                let
+                    config = Config "el" [ 0 ] noMargin Viewport (\e -> e.id)
+                in
+                config.id |> Expect.equal "el"
+        , test "Entry positional constructor" <|
+            \() ->
+                let
+                    entry = Entry "el" True 0.5 zeroRect zeroRect Nothing 100
+                in
+                entry.intersectionRatio |> Expect.equal 0.5
+        , test "Rect positional constructor" <|
+            \() ->
+                let
+                    r = Rect 1 2 3 4 5 6 7 8
+                in
+                ( r.x, r.y ) |> Expect.equal ( 1, 2 )
+        , test "Rect positional constructor dimensions" <|
+            \() ->
+                let
+                    r = Rect 1 2 3 4 5 6 7 8
+                in
+                ( r.width, r.height ) |> Expect.equal ( 3, 4 )
+        , test "RootMargin positional constructor" <|
+            \() ->
+                let
+                    rm = RootMargin 10 20 30 40
+                in
+                ( rm.top, rm.right ) |> Expect.equal ( 10, 20 )
+        , test "RootMargin positional constructor bottom left" <|
+            \() ->
+                let
+                    rm = RootMargin 10 20 30 40
+                in
+                ( rm.bottom, rm.left ) |> Expect.equal ( 30, 40 )
+        ]
+
+
+-- HELPERS
+
+
+zeroRect : Rect
+zeroRect =
+    Rect 0 0 0 0 0 0 0 0
+
+
+makeRect : Float -> Float -> Float -> Float -> Rect
+makeRect x y w h =
+    Rect x y w h y (x + w) (y + h) x
+
+
+makeEntry : String -> Bool -> Float -> Maybe Rect -> Float -> Entry
+makeEntry id isIntersecting ratio rootBounds time =
+    Entry id isIntersecting ratio zeroRect zeroRect rootBounds time

@@ -4,6 +4,7 @@ effect module Observer.Intersection where { subscription = MySub } exposing
     , RootMargin
     , Entry
     , Rect
+    , SelfMsg(..)
     , observe
     , observeMany
     , onVisible
@@ -12,6 +13,10 @@ effect module Observer.Intersection where { subscription = MySub } exposing
     , uniformMargin
     , marginToString
     , rootToString
+    , entryToVisible
+    , selfMsgDecoder
+    , emptyEntry
+    , emptyRect
     , MySub(..)
     , subMap
     )
@@ -163,7 +168,12 @@ a single IntersectionObserver for all targets sharing the same config.
 -}
 observeMany : List String -> { threshold : List Float, rootMargin : RootMargin, root : Root, onEntry : Entry -> msg } -> Sub msg
 observeMany ids config =
-    Sub.batch (List.map (\elemId -> observe { id = elemId, threshold = config.threshold, rootMargin = config.rootMargin, root = config.root, onEntry = config.onEntry }) ids)
+    Sub.batch (List.map (observeOneFromConfig config) ids)
+
+
+observeOneFromConfig : { threshold : List Float, rootMargin : RootMargin, root : Root, onEntry : Entry -> msg } -> String -> Sub msg
+observeOneFromConfig config elemId =
+    observe { id = elemId, threshold = config.threshold, rootMargin = config.rootMargin, root = config.root, onEntry = config.onEntry }
 
 
 {-| Simple visibility detection: fires when visibility state changes.
@@ -178,8 +188,13 @@ onVisible elemId toMsg =
         , threshold = [ 0 ]
         , rootMargin = noMargin
         , root = Viewport
-        , onEntry = \entry -> toMsg entry.isIntersecting
+        , onEntry = entryToVisible toMsg
         }
+
+
+entryToVisible : (Bool -> msg) -> Entry -> msg
+entryToVisible toMsg entry =
+    toMsg entry.isIntersecting
 
 
 {-| Default config with sensible defaults (viewport root, no margin, threshold [0]).
@@ -259,7 +274,7 @@ type SelfMsg
 
 init : Task Never (State msg)
 init =
-    Task.succeed { observations = Dict.empty }
+    Task.succeed (State Dict.empty)
 
 
 
@@ -279,17 +294,27 @@ onEffects router subs state =
             Dict.keys activeSubs
 
         toStop =
-            List.filter (\elemId -> not (Dict.member elemId activeSubs)) currentIds
+            List.filter (isNotInDict activeSubs) currentIds
 
         toStart =
-            List.filter (\elemId -> not (Dict.member elemId state.observations)) activeIds
+            List.filter (isNotInDict state.observations) activeIds
 
         toUpdate =
-            List.filter (\elemId -> Dict.member elemId state.observations) activeIds
+            List.filter (isInDict state.observations) activeIds
     in
     stopObservations toStop state
         |> Task.andThen (startObservations router activeSubs toStart)
         |> Task.andThen (updateCallbacks activeSubs toUpdate)
+
+
+isNotInDict : Dict String a -> String -> Bool
+isNotInDict dict key =
+    not (Dict.member key dict)
+
+
+isInDict : Dict String a -> String -> Bool
+isInDict dict key =
+    Dict.member key dict
 
 
 collectSubs : List (MySub msg) -> Dict String (MySub msg)
@@ -344,29 +369,18 @@ startObservations router activeSubs ids state =
 
 startOne : Platform.Router msg SelfMsg -> String -> List Float -> RootMargin -> Root -> (Entry -> msg) -> State msg -> Task Never (State msg)
 startOne router elemId threshold rootMargin root onEntry state =
-    let
-        sendSelf event =
-            Platform.sendToSelf router (decodeSelfEvent event)
-
-        rootId =
-            rootToString root
-
-        marginStr =
-            marginToString rootMargin
-    in
-    ObserverFFI.observeIntersection elemId rootId marginStr threshold sendSelf
+    ObserverFFI.observeIntersection elemId (rootToString root) (marginToString rootMargin) threshold (makeSendSelf router)
         |> Task.andThen (finishStart elemId onEntry state)
+
+
+makeSendSelf : Platform.Router msg SelfMsg -> Json.Decode.Value -> Task Never ()
+makeSendSelf router event =
+    Platform.sendToSelf router (decodeSelfEvent event)
 
 
 finishStart : String -> (Entry -> msg) -> State msg -> Json.Decode.Value -> Task Never (State msg)
 finishStart elemId onEntry state handle =
-    let
-        obs =
-            { handle = handle
-            , onEntry = onEntry
-            }
-    in
-    Task.succeed { state | observations = Dict.insert elemId obs state.observations }
+    Task.succeed { state | observations = Dict.insert elemId (ObservationState handle onEntry) state.observations }
 
 
 updateCallbacks : Dict String (MySub msg) -> List String -> State msg -> Task Never (State msg)

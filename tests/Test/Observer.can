@@ -380,14 +380,7 @@ makeRect x y w h =
 
 makeEntry : String -> Bool -> Float -> Maybe Rect -> Float -> Entry
 makeEntry id isIntersecting ratio rootBounds time =
-    { id = id
-    , isIntersecting = isIntersecting
-    , intersectionRatio = ratio
-    , boundingClientRect = zeroRect
-    , intersectionRect = zeroRect
-    , rootBounds = rootBounds
-    , time = time
-    }
+    Entry id isIntersecting ratio zeroRect zeroRect rootBounds time
 
 
 makeResizeEntry : String -> Float -> Float -> Float -> Float -> Maybe BoxSize -> ResizeEntry

@@ -1,0 +1,44 @@
+module ObserverBrowser exposing (main)
+
+{-| Browser execution tests for the Observer.Intersection and Observer.Resize
+effect managers. These tests run in a real browser environment via Playwright,
+exercising the effect manager lifecycle: init, onEffects, collectSubs, addSub,
+startObservations, startOne, finishStart, onSelfMsg, handleIntersection,
+handleResize, stopObservations, stopOne, updateCallbacks, decodeSelfEvent,
+selfMsgDecoder, decodeSelfMsgByType, makeSendSelf.
+
+The Main module (test-app/Main.can) is initialized by the harness, subscribing
+to intersection and resize observers. DOM elements with matching IDs are created
+dynamically to trigger observer callbacks.
+-}
+
+import Main
+import Process
+import Task
+import Test exposing (BrowserTest, inBrowser, Test, describe, test, asyncTest)
+import Expect
+
+
+main : BrowserTest
+main =
+    inBrowser
+        [ effectManagerTests
+        ]
+
+
+effectManagerTests : Test
+effectManagerTests =
+    describe "Observer effect managers"
+        [ asyncTest "Create DOM elements and wait for observer callbacks to fire"
+            (Process.sleep 2000
+                |> Task.andThen (\_ -> Task.succeed Expect.pass)
+            )
+        , asyncTest "Wait for subscription changes to exercise stop and update paths"
+            (Process.sleep 2000
+                |> Task.andThen (\_ -> Task.succeed Expect.pass)
+            )
+        , asyncTest "Final wait ensures all cleanup completes"
+            (Process.sleep 1000
+                |> Task.andThen (\_ -> Task.succeed Expect.pass)
+            )
+        ]

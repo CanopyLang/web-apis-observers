@@ -1,0 +1,533 @@
+module Test.Resize exposing (main, tests)
+
+import Basics exposing (..)
+import Json.Decode
+import Json.Encode
+import List
+import Maybe exposing (Maybe(..))
+import Result exposing (Result(..))
+import Test exposing (..)
+import Expect
+import Observer.Resize as Resize exposing
+    ( Config, BoxModel(..), ResizeEntry, BoxSize, Rect
+    , SelfMsg(..)
+    , boxModelToString, entryToSize
+    , selfMsgDecoder, decodeSelfEvent, emptyResizeEntry, emptyRect
+    , MySub(..), subMap
+    )
+
+
+main : Test
+main =
+    tests
+
+
+tests : Test
+tests =
+    describe "Observer.Resize"
+        [ boxModelToStringTests
+        , boxModelPatternTests
+        , resizeEntryTests
+        , boxSizeTests
+        , rectTests
+        , subMapTests
+        , configTests
+        , positionalConstructorTests
+        , entryToSizeTests
+        , decoderTests
+        , emptyValueTests
+        ]
+
+
+
+-- BOX MODEL TO STRING
+
+
+boxModelToStringTests : Test
+boxModelToStringTests =
+    describe "boxModelToString"
+        [ test "ContentBox" <|
+            \() ->
+                boxModelToString ContentBox
+                    |> Expect.equal "content-box"
+        , test "BorderBox" <|
+            \() ->
+                boxModelToString BorderBox
+                    |> Expect.equal "border-box"
+        , test "DevicePixelContentBox" <|
+            \() ->
+                boxModelToString DevicePixelContentBox
+                    |> Expect.equal "device-pixel-content-box"
+        ]
+
+
+
+-- BOX MODEL PATTERN MATCHING
+
+
+boxModelPatternTests : Test
+boxModelPatternTests =
+    describe "BoxModel pattern matching"
+        [ test "ContentBox is ContentBox" <|
+            \() ->
+                let
+                    isContent b =
+                        case b of
+                            ContentBox -> True
+                            _ -> False
+                in
+                isContent ContentBox |> Expect.equal True
+        , test "ContentBox is not BorderBox" <|
+            \() ->
+                let
+                    isBorder b =
+                        case b of
+                            BorderBox -> True
+                            _ -> False
+                in
+                isBorder ContentBox |> Expect.equal False
+        , test "BorderBox is BorderBox" <|
+            \() ->
+                let
+                    isBorder b =
+                        case b of
+                            BorderBox -> True
+                            _ -> False
+                in
+                isBorder BorderBox |> Expect.equal True
+        , test "BorderBox is not DevicePixelContentBox" <|
+            \() ->
+                let
+                    isDevice b =
+                        case b of
+                            DevicePixelContentBox -> True
+                            _ -> False
+                in
+                isDevice BorderBox |> Expect.equal False
+        , test "DevicePixelContentBox is DevicePixelContentBox" <|
+            \() ->
+                let
+                    isDevice b =
+                        case b of
+                            DevicePixelContentBox -> True
+                            _ -> False
+                in
+                isDevice DevicePixelContentBox |> Expect.equal True
+        , test "DevicePixelContentBox is not ContentBox" <|
+            \() ->
+                let
+                    isContent b =
+                        case b of
+                            ContentBox -> True
+                            _ -> False
+                in
+                isContent DevicePixelContentBox |> Expect.equal False
+        , test "all three values distinct via string" <|
+            \() ->
+                let
+                    strs = List.map boxModelToString [ ContentBox, BorderBox, DevicePixelContentBox ]
+                in
+                List.length strs |> Expect.equal 3
+        ]
+
+
+
+-- RESIZE ENTRY
+
+
+resizeEntryTests : Test
+resizeEntryTests =
+    describe "ResizeEntry"
+        [ test "id accessible" <|
+            \() ->
+                (makeResizeEntry "chart" 400 300 420 320 Nothing).id
+                    |> Expect.equal "chart"
+        , test "contentBoxSize inlineSize" <|
+            \() ->
+                (makeResizeEntry "el" 400 300 420 320 Nothing).contentBoxSize.inlineSize
+                    |> Expect.equal 400
+        , test "contentBoxSize blockSize" <|
+            \() ->
+                (makeResizeEntry "el" 400 300 420 320 Nothing).contentBoxSize.blockSize
+                    |> Expect.equal 300
+        , test "borderBoxSize inlineSize" <|
+            \() ->
+                (makeResizeEntry "el" 400 300 420 320 Nothing).borderBoxSize.inlineSize
+                    |> Expect.equal 420
+        , test "borderBoxSize blockSize" <|
+            \() ->
+                (makeResizeEntry "el" 400 300 420 320 Nothing).borderBoxSize.blockSize
+                    |> Expect.equal 320
+        , test "with device pixel size" <|
+            \() ->
+                let
+                    entry = makeResizeEntry "canvas" 200 150 200 150 (Just { inlineSize = 400, blockSize = 300 })
+                in
+                case entry.devicePixelContentBoxSize of
+                    Just s -> s.inlineSize |> Expect.equal 400
+                    Nothing -> Expect.fail "Expected Just"
+        , test "without device pixel size" <|
+            \() ->
+                (makeResizeEntry "div" 100 80 120 100 Nothing).devicePixelContentBoxSize
+                    |> Expect.equal Nothing
+        , test "contentRect is accessible" <|
+            \() ->
+                (makeResizeEntry "el" 200 150 200 150 Nothing).contentRect.width
+                    |> Expect.equal 0
+        , test "zero sizes" <|
+            \() ->
+                let
+                    entry = makeResizeEntry "el" 0 0 0 0 Nothing
+                in
+                ( entry.contentBoxSize.inlineSize, entry.contentBoxSize.blockSize )
+                    |> Expect.equal ( 0, 0 )
+        , test "device pixel blockSize" <|
+            \() ->
+                let
+                    entry = makeResizeEntry "c" 100 100 100 100 (Just { inlineSize = 200, blockSize = 200 })
+                in
+                case entry.devicePixelContentBoxSize of
+                    Just s -> s.blockSize |> Expect.equal 200
+                    Nothing -> Expect.fail "Expected Just"
+        ]
+
+
+
+-- BOX SIZE
+
+
+boxSizeTests : Test
+boxSizeTests =
+    describe "BoxSize"
+        [ test "inlineSize" <|
+            \() ->
+                let
+                    s : BoxSize
+                    s = { inlineSize = 300, blockSize = 200 }
+                in
+                s.inlineSize |> Expect.equal 300
+        , test "blockSize" <|
+            \() ->
+                let
+                    s : BoxSize
+                    s = { inlineSize = 300, blockSize = 200 }
+                in
+                s.blockSize |> Expect.equal 200
+        , test "zero values" <|
+            \() ->
+                let
+                    s : BoxSize
+                    s = { inlineSize = 0, blockSize = 0 }
+                in
+                ( s.inlineSize, s.blockSize ) |> Expect.equal ( 0, 0 )
+        , test "fractional values" <|
+            \() ->
+                let
+                    s : BoxSize
+                    s = { inlineSize = 10.5, blockSize = 20.75 }
+                in
+                ( s.inlineSize, s.blockSize ) |> Expect.equal ( 10.5, 20.75 )
+        ]
+
+
+
+-- RECT
+
+
+rectTests : Test
+rectTests =
+    describe "Rect"
+        [ test "x and y accessible" <|
+            \() ->
+                let
+                    r : Rect
+                    r = { x = 10, y = 20, width = 100, height = 50, top = 20, right = 110, bottom = 70, left = 10 }
+                in
+                ( r.x, r.y ) |> Expect.equal ( 10, 20 )
+        , test "width and height accessible" <|
+            \() ->
+                let
+                    r : Rect
+                    r = { x = 10, y = 20, width = 100, height = 50, top = 20, right = 110, bottom = 70, left = 10 }
+                in
+                ( r.width, r.height ) |> Expect.equal ( 100, 50 )
+        , test "top and right" <|
+            \() ->
+                let
+                    r : Rect
+                    r = { x = 10, y = 20, width = 100, height = 50, top = 20, right = 110, bottom = 70, left = 10 }
+                in
+                ( r.top, r.right ) |> Expect.equal ( 20, 110 )
+        , test "bottom and left" <|
+            \() ->
+                let
+                    r : Rect
+                    r = { x = 10, y = 20, width = 100, height = 50, top = 20, right = 110, bottom = 70, left = 10 }
+                in
+                ( r.bottom, r.left ) |> Expect.equal ( 70, 10 )
+        , test "zero rect" <|
+            \() ->
+                let
+                    r : Rect
+                    r = { x = 0, y = 0, width = 0, height = 0, top = 0, right = 0, bottom = 0, left = 0 }
+                in
+                r.width |> Expect.equal 0
+        ]
+
+
+
+-- SUBMAP
+
+
+subMapTests : Test
+subMapTests =
+    describe "subMap"
+        [ test "maps callback result" <|
+            \() ->
+                let
+                    original = Observe "el" ContentBox (\e -> e.id)
+                    mapped = subMap String.toUpper original
+                    entry = makeResizeEntry "test" 100 50 100 50 Nothing
+                in
+                case mapped of
+                    Observe _ _ onResize ->
+                        onResize entry |> Expect.equal "TEST"
+        , test "preserves element id" <|
+            \() ->
+                case subMap identity (Observe "my-el" ContentBox identity) of
+                    Observe elemId _ _ ->
+                        elemId |> Expect.equal "my-el"
+        , test "preserves box model" <|
+            \() ->
+                case subMap identity (Observe "el" BorderBox identity) of
+                    Observe _ box _ ->
+                        boxModelToString box |> Expect.equal "border-box"
+        , test "composition of maps" <|
+            \() ->
+                let
+                    original = Observe "el" ContentBox (\e -> e.id)
+                    mapped = subMap String.toUpper (subMap (\s -> s ++ "!") original)
+                    entry = makeResizeEntry "test" 0 0 0 0 Nothing
+                in
+                case mapped of
+                    Observe _ _ onResize ->
+                        onResize entry |> Expect.equal "TEST!"
+        ]
+
+
+
+-- CONFIG
+
+
+configTests : Test
+configTests =
+    describe "Config"
+        [ test "config fields accessible" <|
+            \() ->
+                let
+                    config : Config String
+                    config = { id = "chart", box = ContentBox, onResize = \entry -> entry.id }
+                in
+                config.id |> Expect.equal "chart"
+        , test "config with BorderBox" <|
+            \() ->
+                let
+                    config : Config String
+                    config = { id = "el", box = BorderBox, onResize = \_ -> "resized" }
+                in
+                boxModelToString config.box |> Expect.equal "border-box"
+        , test "onResize callback invocation" <|
+            \() ->
+                let
+                    config : Config String
+                    config =
+                        { id = "el"
+                        , box = ContentBox
+                        , onResize = \e -> String.fromFloat e.contentBoxSize.inlineSize
+                        }
+
+                    entry = makeResizeEntry "el" 320 240 340 260 Nothing
+                in
+                config.onResize entry |> Expect.equal "320"
+        ]
+
+
+
+-- DECODER
+
+
+decoderTests : Test
+decoderTests =
+    describe "selfMsgDecoder"
+        [ test "decodes valid resize message" <|
+            \() ->
+                let
+                    boxSizeJson =
+                        Json.Encode.object
+                            [ ( "inlineSize", Json.Encode.float 320 )
+                            , ( "blockSize", Json.Encode.float 240 )
+                            ]
+
+                    rectJson =
+                        Json.Encode.object
+                            [ ( "x", Json.Encode.float 0 )
+                            , ( "y", Json.Encode.float 0 )
+                            , ( "width", Json.Encode.float 320 )
+                            , ( "height", Json.Encode.float 240 )
+                            , ( "top", Json.Encode.float 0 )
+                            , ( "right", Json.Encode.float 320 )
+                            , ( "bottom", Json.Encode.float 240 )
+                            , ( "left", Json.Encode.float 0 )
+                            ]
+
+                    entryJson =
+                        Json.Encode.object
+                            [ ( "id", Json.Encode.string "resize-el" )
+                            , ( "contentBoxSize", boxSizeJson )
+                            , ( "borderBoxSize", boxSizeJson )
+                            , ( "devicePixelContentBoxSize", Json.Encode.null )
+                            , ( "contentRect", rectJson )
+                            ]
+
+                    selfMsgJson =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Resize" )
+                            , ( "a", entryJson )
+                            ]
+
+                    result =
+                        Json.Decode.decodeValue selfMsgDecoder selfMsgJson
+                in
+                case result of
+                    Ok (GotResize entry) ->
+                        ( entry.id, entry.contentBoxSize.inlineSize )
+                            |> Expect.equal ( "resize-el", 320 )
+
+                    Err _ ->
+                        Expect.fail "Expected successful decode"
+        , test "fails on unknown message type" <|
+            \() ->
+                let
+                    selfMsgJson =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Unknown" )
+                            ]
+
+                    result =
+                        Json.Decode.decodeValue selfMsgDecoder selfMsgJson
+                in
+                case result of
+                    Ok _ ->
+                        Expect.fail "Expected decode failure"
+
+                    Err _ ->
+                        Expect.pass
+        ]
+
+
+emptyValueTests : Test
+emptyValueTests =
+    describe "empty values"
+        [ test "emptyResizeEntry has empty id" <|
+            \() ->
+                emptyResizeEntry.id |> Expect.equal ""
+        , test "emptyResizeEntry has zero content box size" <|
+            \() ->
+                ( emptyResizeEntry.contentBoxSize.inlineSize, emptyResizeEntry.contentBoxSize.blockSize )
+                    |> Expect.equal ( 0, 0 )
+        , test "emptyResizeEntry has zero border box size" <|
+            \() ->
+                ( emptyResizeEntry.borderBoxSize.inlineSize, emptyResizeEntry.borderBoxSize.blockSize )
+                    |> Expect.equal ( 0, 0 )
+        , test "emptyResizeEntry has Nothing device pixel size" <|
+            \() ->
+                emptyResizeEntry.devicePixelContentBoxSize |> Expect.equal Nothing
+        , test "emptyRect has zero x" <|
+            \() ->
+                emptyRect.x |> Expect.equal 0
+        , test "emptyRect has zero width" <|
+            \() ->
+                emptyRect.width |> Expect.equal 0
+        ]
+
+
+-- ENTRY TO SIZE
+
+
+entryToSizeTests : Test
+entryToSizeTests =
+    describe "entryToSize"
+        [ test "extracts inline and block size" <|
+            \() ->
+                let
+                    entry = makeResizeEntry "el" 320 240 340 260 Nothing
+                in
+                entryToSize (\w h -> String.fromFloat w ++ "x" ++ String.fromFloat h) entry
+                    |> Expect.equal "320x240"
+        , test "zero sizes" <|
+            \() ->
+                let
+                    entry = makeResizeEntry "el" 0 0 0 0 Nothing
+                in
+                entryToSize (\w h -> ( w, h )) entry
+                    |> Expect.equal ( 0, 0 )
+        , test "uses content box size" <|
+            \() ->
+                let
+                    entry = makeResizeEntry "el" 100 50 200 100 Nothing
+                in
+                entryToSize (\w _ -> w) entry
+                    |> Expect.equal 100
+        ]
+
+
+-- POSITIONAL CONSTRUCTORS
+
+
+positionalConstructorTests : Test
+positionalConstructorTests =
+    describe "positional constructors"
+        [ test "BoxSize positional constructor" <|
+            \() ->
+                let
+                    bs = BoxSize 100 200
+                in
+                ( bs.inlineSize, bs.blockSize ) |> Expect.equal ( 100, 200 )
+        , test "Config positional constructor" <|
+            \() ->
+                let
+                    config = Config "el" ContentBox (\e -> e.id)
+                in
+                config.id |> Expect.equal "el"
+        , test "ResizeEntry positional constructor" <|
+            \() ->
+                let
+                    entry = ResizeEntry "el" (BoxSize 100 50) (BoxSize 120 70) Nothing zeroRect
+                in
+                entry.contentBoxSize.inlineSize |> Expect.equal 100
+        , test "Rect positional constructor" <|
+            \() ->
+                let
+                    r = Rect 1 2 3 4 5 6 7 8
+                in
+                ( r.x, r.y ) |> Expect.equal ( 1, 2 )
+        , test "Rect positional constructor dimensions" <|
+            \() ->
+                let
+                    r = Rect 1 2 3 4 5 6 7 8
+                in
+                ( r.width, r.height ) |> Expect.equal ( 3, 4 )
+        ]
+
+
+-- HELPERS
+
+
+zeroRect : Rect
+zeroRect =
+    Rect 0 0 0 0 0 0 0 0
+
+
+makeResizeEntry : String -> Float -> Float -> Float -> Float -> Maybe BoxSize -> ResizeEntry
+makeResizeEntry id cInline cBlock bInline bBlock devicePixel =
+    ResizeEntry id (BoxSize cInline cBlock) (BoxSize bInline bBlock) devicePixel zeroRect
