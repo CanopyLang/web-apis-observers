@@ -1,0 +1,658 @@
+module Test.Observer.Mutation exposing (main, tests)
+
+import Basics exposing (..)
+import Json.Decode
+import Json.Encode
+import List
+import Maybe exposing (Maybe(..))
+import Result exposing (Result(..))
+import Test exposing (..)
+import Expect
+import Observer.Mutation as Mutation exposing
+    ( Config
+    , defaultConfig
+    , MutationRecord
+    , MutationType(..)
+    , AttributeChange
+    , ChildChange
+    , CharacterDataChange
+    , SelfMsg(..)
+    , selfMsgDecoder
+    , decodeSelfEvent
+    , emptyMutationRecord
+    , MySub(..)
+    , subMap
+    )
+
+
+main : Test
+main =
+    tests
+
+
+tests : Test
+tests =
+    describe "Observer.Mutation"
+        [ defaultConfigTests
+        , mutationTypeTests
+        , mutationRecordTests
+        , childChangeTests
+        , attributeChangeTests
+        , characterDataChangeTests
+        , subMapTests
+        , decoderTests
+        , emptyValueTests
+        ]
+
+
+
+-- DEFAULT CONFIG
+
+
+defaultConfigTests : Test
+defaultConfigTests =
+    describe "defaultConfig"
+        [ test "childList is True" <|
+            \() ->
+                defaultConfig.childList |> Expect.equal True
+        , test "attributes is False" <|
+            \() ->
+                defaultConfig.attributes |> Expect.equal False
+        , test "characterData is False" <|
+            \() ->
+                defaultConfig.characterData |> Expect.equal False
+        , test "subtree is False" <|
+            \() ->
+                defaultConfig.subtree |> Expect.equal False
+        , test "attributeOldValue is False" <|
+            \() ->
+                defaultConfig.attributeOldValue |> Expect.equal False
+        , test "characterDataOldValue is False" <|
+            \() ->
+                defaultConfig.characterDataOldValue |> Expect.equal False
+        , test "record update childList to False" <|
+            \() ->
+                { defaultConfig | childList = False }.childList
+                    |> Expect.equal False
+        , test "record update attributes to True" <|
+            \() ->
+                { defaultConfig | attributes = True }.attributes
+                    |> Expect.equal True
+        , test "record update subtree to True" <|
+            \() ->
+                { defaultConfig | subtree = True }.subtree
+                    |> Expect.equal True
+        , test "record update characterData to True" <|
+            \() ->
+                { defaultConfig | characterData = True }.characterData
+                    |> Expect.equal True
+        , test "record update attributeOldValue to True" <|
+            \() ->
+                { defaultConfig | attributeOldValue = True }.attributeOldValue
+                    |> Expect.equal True
+        , test "record update characterDataOldValue to True" <|
+            \() ->
+                { defaultConfig | characterDataOldValue = True }.characterDataOldValue
+                    |> Expect.equal True
+        ]
+
+
+
+-- MUTATION TYPE
+
+
+mutationTypeTests : Test
+mutationTypeTests =
+    describe "MutationType constructors"
+        [ test "ChildListMutation pattern match" <|
+            \() ->
+                let
+                    mt = ChildListMutation { addedCount = 2, removedCount = 1 }
+                    isChildList m =
+                        case m of
+                            ChildListMutation _ -> True
+                            _ -> False
+                in
+                isChildList mt |> Expect.equal True
+        , test "AttributeMutation pattern match" <|
+            \() ->
+                let
+                    mt = AttributeMutation { attributeName = "class", oldValue = Nothing }
+                    isAttr m =
+                        case m of
+                            AttributeMutation _ -> True
+                            _ -> False
+                in
+                isAttr mt |> Expect.equal True
+        , test "CharacterDataMutation pattern match" <|
+            \() ->
+                let
+                    mt = CharacterDataMutation { oldValue = Just "old text" }
+                    isChar m =
+                        case m of
+                            CharacterDataMutation _ -> True
+                            _ -> False
+                in
+                isChar mt |> Expect.equal True
+        , test "ChildListMutation is not AttributeMutation" <|
+            \() ->
+                let
+                    mt = ChildListMutation { addedCount = 0, removedCount = 0 }
+                    isAttr m =
+                        case m of
+                            AttributeMutation _ -> True
+                            _ -> False
+                in
+                isAttr mt |> Expect.equal False
+        , test "AttributeMutation is not CharacterDataMutation" <|
+            \() ->
+                let
+                    mt = AttributeMutation { attributeName = "id", oldValue = Nothing }
+                    isChar m =
+                        case m of
+                            CharacterDataMutation _ -> True
+                            _ -> False
+                in
+                isChar mt |> Expect.equal False
+        , test "CharacterDataMutation is not ChildListMutation" <|
+            \() ->
+                let
+                    mt = CharacterDataMutation { oldValue = Nothing }
+                    isChildList m =
+                        case m of
+                            ChildListMutation _ -> True
+                            _ -> False
+                in
+                isChildList mt |> Expect.equal False
+        ]
+
+
+
+-- MUTATION RECORD
+
+
+mutationRecordTests : Test
+mutationRecordTests =
+    describe "MutationRecord"
+        [ test "targetId accessible" <|
+            \() ->
+                (makeChildRecord "my-el" 1 0).targetId
+                    |> Expect.equal "my-el"
+        , test "mutationType accessible" <|
+            \() ->
+                let
+                    record = makeChildRecord "el" 3 2
+                    isChildList m =
+                        case m of
+                            ChildListMutation _ -> True
+                            _ -> False
+                in
+                isChildList record.mutationType |> Expect.equal True
+        , test "attribute record targetId" <|
+            \() ->
+                (makeAttrRecord "target" "data-active" (Just "false")).targetId
+                    |> Expect.equal "target"
+        , test "chardata record targetId" <|
+            \() ->
+                (makeCharDataRecord "text-node" Nothing).targetId
+                    |> Expect.equal "text-node"
+        ]
+
+
+
+-- CHILD CHANGE
+
+
+childChangeTests : Test
+childChangeTests =
+    describe "ChildChange"
+        [ test "addedCount accessible" <|
+            \() ->
+                let
+                    record = makeChildRecord "el" 5 0
+                in
+                case record.mutationType of
+                    ChildListMutation c -> c.addedCount |> Expect.equal 5
+                    _ -> Expect.fail "Expected ChildListMutation"
+        , test "removedCount accessible" <|
+            \() ->
+                let
+                    record = makeChildRecord "el" 0 3
+                in
+                case record.mutationType of
+                    ChildListMutation c -> c.removedCount |> Expect.equal 3
+                    _ -> Expect.fail "Expected ChildListMutation"
+        , test "zero addedCount and removedCount" <|
+            \() ->
+                let
+                    record = makeChildRecord "el" 0 0
+                in
+                case record.mutationType of
+                    ChildListMutation c -> ( c.addedCount, c.removedCount ) |> Expect.equal ( 0, 0 )
+                    _ -> Expect.fail "Expected ChildListMutation"
+        , test "both added and removed" <|
+            \() ->
+                let
+                    record = makeChildRecord "el" 2 3
+                in
+                case record.mutationType of
+                    ChildListMutation c -> ( c.addedCount, c.removedCount ) |> Expect.equal ( 2, 3 )
+                    _ -> Expect.fail "Expected ChildListMutation"
+        ]
+
+
+
+-- ATTRIBUTE CHANGE
+
+
+attributeChangeTests : Test
+attributeChangeTests =
+    describe "AttributeChange"
+        [ test "attributeName accessible" <|
+            \() ->
+                let
+                    record = makeAttrRecord "el" "class" Nothing
+                in
+                case record.mutationType of
+                    AttributeMutation a -> a.attributeName |> Expect.equal "class"
+                    _ -> Expect.fail "Expected AttributeMutation"
+        , test "oldValue Nothing when not requested" <|
+            \() ->
+                let
+                    record = makeAttrRecord "el" "data-id" Nothing
+                in
+                case record.mutationType of
+                    AttributeMutation a -> a.oldValue |> Expect.equal Nothing
+                    _ -> Expect.fail "Expected AttributeMutation"
+        , test "oldValue Just when present" <|
+            \() ->
+                let
+                    record = makeAttrRecord "el" "aria-expanded" (Just "false")
+                in
+                case record.mutationType of
+                    AttributeMutation a -> a.oldValue |> Expect.equal (Just "false")
+                    _ -> Expect.fail "Expected AttributeMutation"
+        , test "empty attribute name" <|
+            \() ->
+                let
+                    record = makeAttrRecord "el" "" Nothing
+                in
+                case record.mutationType of
+                    AttributeMutation a -> a.attributeName |> Expect.equal ""
+                    _ -> Expect.fail "Expected AttributeMutation"
+        ]
+
+
+
+-- CHARACTER DATA CHANGE
+
+
+characterDataChangeTests : Test
+characterDataChangeTests =
+    describe "CharacterDataChange"
+        [ test "oldValue Nothing when not requested" <|
+            \() ->
+                let
+                    record = makeCharDataRecord "el" Nothing
+                in
+                case record.mutationType of
+                    CharacterDataMutation c -> c.oldValue |> Expect.equal Nothing
+                    _ -> Expect.fail "Expected CharacterDataMutation"
+        , test "oldValue Just when present" <|
+            \() ->
+                let
+                    record = makeCharDataRecord "el" (Just "previous text")
+                in
+                case record.mutationType of
+                    CharacterDataMutation c -> c.oldValue |> Expect.equal (Just "previous text")
+                    _ -> Expect.fail "Expected CharacterDataMutation"
+        , test "oldValue Just empty string" <|
+            \() ->
+                let
+                    record = makeCharDataRecord "el" (Just "")
+                in
+                case record.mutationType of
+                    CharacterDataMutation c -> c.oldValue |> Expect.equal (Just "")
+                    _ -> Expect.fail "Expected CharacterDataMutation"
+        ]
+
+
+
+-- SUBMAP
+
+
+subMapTests : Test
+subMapTests =
+    describe "subMap"
+        [ test "maps callback result" <|
+            \() ->
+                let
+                    original = Observe "el" defaultConfig (\recs -> List.length recs)
+                    mapped = subMap (\n -> n * 2) original
+                    sampleRecords = [ makeChildRecord "el" 1 0 ]
+                in
+                case mapped of
+                    Observe _ _ onMutation ->
+                        onMutation sampleRecords |> Expect.equal 2
+        , test "preserves element id" <|
+            \() ->
+                case subMap identity (Observe "my-el" defaultConfig identity) of
+                    Observe elemId _ _ ->
+                        elemId |> Expect.equal "my-el"
+        , test "preserves config childList" <|
+            \() ->
+                let
+                    config = { defaultConfig | attributes = True }
+                in
+                case subMap identity (Observe "el" config identity) of
+                    Observe _ c _ ->
+                        c.attributes |> Expect.equal True
+        , test "preserves config subtree" <|
+            \() ->
+                let
+                    config = { defaultConfig | subtree = True }
+                in
+                case subMap identity (Observe "el" config identity) of
+                    Observe _ c _ ->
+                        c.subtree |> Expect.equal True
+        , test "composition of maps" <|
+            \() ->
+                let
+                    original = Observe "el" defaultConfig (\_ -> "base")
+                    mapped = subMap String.toUpper (subMap (\s -> s ++ "!") original)
+                in
+                case mapped of
+                    Observe _ _ onMutation ->
+                        onMutation [] |> Expect.equal "BASE!"
+        ]
+
+
+
+-- DECODER
+
+
+decoderTests : Test
+decoderTests =
+    describe "selfMsgDecoder"
+        [ test "decodes childList mutation" <|
+            \() ->
+                let
+                    mutationTypeJson =
+                        Json.Encode.object
+                            [ ( "type", Json.Encode.string "childList" )
+                            , ( "addedCount", Json.Encode.int 2 )
+                            , ( "removedCount", Json.Encode.int 1 )
+                            ]
+
+                    recordJson =
+                        Json.Encode.object
+                            [ ( "mutationType", mutationTypeJson )
+                            , ( "targetId", Json.Encode.string "my-list" )
+                            ]
+
+                    selfMsgJson =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Mutation" )
+                            , ( "a", Json.Encode.list identity [ recordJson ] )
+                            ]
+
+                    result =
+                        Json.Decode.decodeValue selfMsgDecoder selfMsgJson
+                in
+                case result of
+                    Ok (GotMutation records) ->
+                        case records of
+                            [ record ] ->
+                                record.targetId |> Expect.equal "my-list"
+
+                            _ ->
+                                Expect.fail "Expected exactly one record"
+
+                    Err _ ->
+                        Expect.fail "Expected successful decode"
+        , test "decodes attribute mutation" <|
+            \() ->
+                let
+                    mutationTypeJson =
+                        Json.Encode.object
+                            [ ( "type", Json.Encode.string "attributes" )
+                            , ( "attributeName", Json.Encode.string "class" )
+                            , ( "oldValue", Json.Encode.string "btn" )
+                            ]
+
+                    recordJson =
+                        Json.Encode.object
+                            [ ( "mutationType", mutationTypeJson )
+                            , ( "targetId", Json.Encode.string "button-el" )
+                            ]
+
+                    selfMsgJson =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Mutation" )
+                            , ( "a", Json.Encode.list identity [ recordJson ] )
+                            ]
+
+                    result =
+                        Json.Decode.decodeValue selfMsgDecoder selfMsgJson
+                in
+                case result of
+                    Ok (GotMutation records) ->
+                        case records of
+                            [ record ] ->
+                                case record.mutationType of
+                                    AttributeMutation a ->
+                                        ( a.attributeName, a.oldValue )
+                                            |> Expect.equal ( "class", Just "btn" )
+
+                                    _ ->
+                                        Expect.fail "Expected AttributeMutation"
+
+                            _ ->
+                                Expect.fail "Expected exactly one record"
+
+                    Err _ ->
+                        Expect.fail "Expected successful decode"
+        , test "decodes characterData mutation with null oldValue" <|
+            \() ->
+                let
+                    mutationTypeJson =
+                        Json.Encode.object
+                            [ ( "type", Json.Encode.string "characterData" )
+                            , ( "oldValue", Json.Encode.null )
+                            ]
+
+                    recordJson =
+                        Json.Encode.object
+                            [ ( "mutationType", mutationTypeJson )
+                            , ( "targetId", Json.Encode.string "text-el" )
+                            ]
+
+                    selfMsgJson =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Mutation" )
+                            , ( "a", Json.Encode.list identity [ recordJson ] )
+                            ]
+
+                    result =
+                        Json.Decode.decodeValue selfMsgDecoder selfMsgJson
+                in
+                case result of
+                    Ok (GotMutation records) ->
+                        case records of
+                            [ record ] ->
+                                case record.mutationType of
+                                    CharacterDataMutation c ->
+                                        c.oldValue |> Expect.equal Nothing
+
+                                    _ ->
+                                        Expect.fail "Expected CharacterDataMutation"
+
+                            _ ->
+                                Expect.fail "Expected exactly one record"
+
+                    Err _ ->
+                        Expect.fail "Expected successful decode"
+        , test "decodes empty mutation list" <|
+            \() ->
+                let
+                    selfMsgJson =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Mutation" )
+                            , ( "a", Json.Encode.list identity [] )
+                            ]
+
+                    result =
+                        Json.Decode.decodeValue selfMsgDecoder selfMsgJson
+                in
+                case result of
+                    Ok (GotMutation records) ->
+                        List.length records |> Expect.equal 0
+
+                    Err _ ->
+                        Expect.fail "Expected successful decode"
+        , test "decodes multiple mutation records" <|
+            \() ->
+                let
+                    makeRecord targetId =
+                        Json.Encode.object
+                            [ ( "mutationType"
+                              , Json.Encode.object
+                                    [ ( "type", Json.Encode.string "childList" )
+                                    , ( "addedCount", Json.Encode.int 1 )
+                                    , ( "removedCount", Json.Encode.int 0 )
+                                    ]
+                              )
+                            , ( "targetId", Json.Encode.string targetId )
+                            ]
+
+                    selfMsgJson =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Mutation" )
+                            , ( "a", Json.Encode.list identity [ makeRecord "el1", makeRecord "el2" ] )
+                            ]
+
+                    result =
+                        Json.Decode.decodeValue selfMsgDecoder selfMsgJson
+                in
+                case result of
+                    Ok (GotMutation records) ->
+                        List.length records |> Expect.equal 2
+
+                    Err _ ->
+                        Expect.fail "Expected successful decode"
+        , test "fails on unknown message type" <|
+            \() ->
+                let
+                    selfMsgJson =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Unknown" )
+                            ]
+
+                    result =
+                        Json.Decode.decodeValue selfMsgDecoder selfMsgJson
+                in
+                case result of
+                    Ok _ ->
+                        Expect.fail "Expected decode failure"
+
+                    Err _ ->
+                        Expect.pass
+        , test "childList record addedCount decoded correctly" <|
+            \() ->
+                let
+                    mutationTypeJson =
+                        Json.Encode.object
+                            [ ( "type", Json.Encode.string "childList" )
+                            , ( "addedCount", Json.Encode.int 7 )
+                            , ( "removedCount", Json.Encode.int 0 )
+                            ]
+
+                    recordJson =
+                        Json.Encode.object
+                            [ ( "mutationType", mutationTypeJson )
+                            , ( "targetId", Json.Encode.string "parent" )
+                            ]
+
+                    selfMsgJson =
+                        Json.Encode.object
+                            [ ( "$", Json.Encode.string "Mutation" )
+                            , ( "a", Json.Encode.list identity [ recordJson ] )
+                            ]
+
+                    result =
+                        Json.Decode.decodeValue selfMsgDecoder selfMsgJson
+                in
+                case result of
+                    Ok (GotMutation records) ->
+                        case records of
+                            [ record ] ->
+                                case record.mutationType of
+                                    ChildListMutation c ->
+                                        c.addedCount |> Expect.equal 7
+
+                                    _ ->
+                                        Expect.fail "Expected ChildListMutation"
+
+                            _ ->
+                                Expect.fail "Expected one record"
+
+                    Err _ ->
+                        Expect.fail "Expected successful decode"
+        ]
+
+
+
+-- EMPTY VALUES
+
+
+emptyValueTests : Test
+emptyValueTests =
+    describe "emptyMutationRecord"
+        [ test "emptyMutationRecord has empty targetId" <|
+            \() ->
+                emptyMutationRecord.targetId |> Expect.equal ""
+        , test "emptyMutationRecord mutationType is ChildListMutation" <|
+            \() ->
+                let
+                    isChildList m =
+                        case m of
+                            ChildListMutation _ -> True
+                            _ -> False
+                in
+                isChildList emptyMutationRecord.mutationType |> Expect.equal True
+        , test "emptyMutationRecord addedCount is zero" <|
+            \() ->
+                case emptyMutationRecord.mutationType of
+                    ChildListMutation c -> c.addedCount |> Expect.equal 0
+                    _ -> Expect.fail "Expected ChildListMutation"
+        , test "emptyMutationRecord removedCount is zero" <|
+            \() ->
+                case emptyMutationRecord.mutationType of
+                    ChildListMutation c -> c.removedCount |> Expect.equal 0
+                    _ -> Expect.fail "Expected ChildListMutation"
+        ]
+
+
+
+-- HELPERS
+
+
+makeChildRecord : String -> Int -> Int -> MutationRecord
+makeChildRecord targetId added removed =
+    { mutationType = ChildListMutation { addedCount = added, removedCount = removed }
+    , targetId = targetId
+    }
+
+
+makeAttrRecord : String -> String -> Maybe String -> MutationRecord
+makeAttrRecord targetId name oldValue =
+    { mutationType = AttributeMutation { attributeName = name, oldValue = oldValue }
+    , targetId = targetId
+    }
+
+
+makeCharDataRecord : String -> Maybe String -> MutationRecord
+makeCharDataRecord targetId oldValue =
+    { mutationType = CharacterDataMutation { oldValue = oldValue }
+    , targetId = targetId
+    }

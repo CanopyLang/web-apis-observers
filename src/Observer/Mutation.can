@@ -1,0 +1,458 @@
+effect module Observer.Mutation where { subscription = MySub } exposing
+    ( Config
+    , defaultConfig
+    , MutationRecord
+    , MutationType(..)
+    , AttributeChange
+    , ChildChange
+    , CharacterDataChange
+    , SelfMsg(..)
+    , observe
+    , observeSubtree
+    , selfMsgDecoder
+    , decodeSelfEvent
+    , emptyMutationRecord
+    , MySub(..)
+    , subMap
+    )
+
+
+{-| Subscribe to DOM mutation changes on elements.
+
+Uses the browser's MutationObserver API to detect when elements' child nodes,
+attributes, or text content change.
+
+Common use cases include observing third-party widget output, detecting dynamic
+content injected by other scripts, and reacting to attribute changes on elements
+you do not fully control.
+
+Elements are identified by their DOM ID, which must match an element rendered
+by your view function via `Html.Attributes.id`.
+
+
+# Configuration
+
+@docs Config, defaultConfig
+
+
+# Observation Results
+
+@docs MutationRecord, MutationType, ChildChange, AttributeChange, CharacterDataChange
+
+
+# Subscriptions
+
+@docs observe, observeSubtree
+
+-}
+
+
+foreign import javascript "external/observer.js" as ObserverFFI
+
+import Dict exposing (Dict)
+import Json.Decode
+import Json.Encode
+import Platform
+import Process
+import Task exposing (Task)
+
+
+
+-- TYPES
+
+
+{-| Configuration for observing DOM mutations on an element.
+
+- `childList` — observe additions and removals of direct child nodes.
+- `attributes` — observe changes to any attribute on the element.
+- `characterData` — observe changes to the text content of the element.
+- `subtree` — extend observation to all descendants, not just direct children.
+- `attributeOldValue` — include the previous attribute value in each record
+  (only meaningful when `attributes` is True).
+- `characterDataOldValue` — include the previous text content in each record
+  (only meaningful when `characterData` is True).
+-}
+type alias Config =
+    { childList : Bool
+    , attributes : Bool
+    , characterData : Bool
+    , subtree : Bool
+    , attributeOldValue : Bool
+    , characterDataOldValue : Bool
+    }
+
+
+{-| Default configuration observing direct child list changes only.
+
+All other observation types are off. This is the most common starting point
+and the least expensive in terms of browser overhead.
+-}
+defaultConfig : Config
+defaultConfig =
+    { childList = True
+    , attributes = False
+    , characterData = False
+    , subtree = False
+    , attributeOldValue = False
+    , characterDataOldValue = False
+    }
+
+
+{-| A single mutation that was observed on an element.
+
+`targetId` is the DOM id of the element that changed. For subtree observations
+this may be a descendant of the directly observed element.
+-}
+type alias MutationRecord =
+    { mutationType : MutationType
+    , targetId : String
+    }
+
+
+{-| The kind of mutation that was observed, with type-specific data. -}
+type MutationType
+    = ChildListMutation ChildChange
+    | AttributeMutation AttributeChange
+    | CharacterDataMutation CharacterDataChange
+
+
+{-| Data for a child-list mutation: how many child nodes were added or removed. -}
+type alias ChildChange =
+    { addedCount : Int
+    , removedCount : Int
+    }
+
+
+{-| Data for an attribute mutation: the attribute name and the previous value
+(Nothing when `attributeOldValue` was False in the config). -}
+type alias AttributeChange =
+    { attributeName : String
+    , oldValue : Maybe String
+    }
+
+
+{-| Data for a character-data mutation: the previous text content
+(Nothing when `characterDataOldValue` was False in the config). -}
+type alias CharacterDataChange =
+    { oldValue : Maybe String
+    }
+
+
+
+-- SUBSCRIPTIONS
+
+
+{-| Subscribe to mutation changes on an element.
+
+The element is identified by its DOM ID. Each time a batch of mutations
+matching the config occurs, the callback receives the full list of records.
+
+When the subscription is removed the underlying MutationObserver is
+automatically disconnected.
+
+    subscriptions : Model -> Sub Msg
+    subscriptions model =
+        Observer.Mutation.observe "live-region"
+            { Observer.Mutation.defaultConfig | attributes = True }
+            MutationsObserved
+-}
+observe : String -> Config -> (List MutationRecord -> msg) -> Sub msg
+observe elemId config onMutation =
+    subscription (Observe elemId config onMutation)
+
+
+{-| Observe mutations on an element and all its descendants.
+
+Convenience wrapper equivalent to calling `observe` with `defaultConfig`
+extended to set both `subtree = True` and `childList = True`.
+
+    subscriptions model =
+        Observer.Mutation.observeSubtree "app-root" TreeChanged
+-}
+observeSubtree : String -> (List MutationRecord -> msg) -> Sub msg
+observeSubtree elemId onMutation =
+    observe elemId subtreeConfig onMutation
+
+
+subtreeConfig : Config
+subtreeConfig =
+    { defaultConfig | subtree = True, childList = True }
+
+
+
+-- EFFECT MANAGER INTERNALS
+
+
+type MySub msg
+    = Observe String Config (List MutationRecord -> msg)
+
+
+subMap : (a -> b) -> MySub a -> MySub b
+subMap func (Observe elemId config onMutation) =
+    Observe elemId config (func << onMutation)
+
+
+
+-- STATE
+
+
+type alias State msg =
+    { observations : Dict String (ObservationState msg)
+    }
+
+
+type alias ObservationState msg =
+    { handle : Json.Decode.Value
+    , onMutation : List MutationRecord -> msg
+    }
+
+
+type SelfMsg
+    = GotMutation (List MutationRecord)
+
+
+
+-- INIT
+
+
+init : Task Never (State msg)
+init =
+    Task.succeed (State Dict.empty)
+
+
+
+-- ON EFFECTS
+
+
+onEffects : Platform.Router msg SelfMsg -> List (MySub msg) -> State msg -> Task Never (State msg)
+onEffects router subs state =
+    let
+        activeSubs =
+            collectSubs subs
+
+        currentIds =
+            Dict.keys state.observations
+
+        activeIds =
+            Dict.keys activeSubs
+
+        toStop =
+            List.filter (isNotInDict activeSubs) currentIds
+
+        toStart =
+            List.filter (isNotInDict state.observations) activeIds
+
+        toUpdate =
+            List.filter (isInDict state.observations) activeIds
+    in
+    stopObservations toStop state
+        |> Task.andThen (startObservations router activeSubs toStart)
+        |> Task.andThen (updateCallbacks activeSubs toUpdate)
+
+
+isNotInDict : Dict String a -> String -> Bool
+isNotInDict dict key =
+    not (Dict.member key dict)
+
+
+isInDict : Dict String a -> String -> Bool
+isInDict dict key =
+    Dict.member key dict
+
+
+collectSubs : List (MySub msg) -> Dict String (MySub msg)
+collectSubs subs =
+    List.foldl addSub Dict.empty subs
+
+
+addSub : MySub msg -> Dict String (MySub msg) -> Dict String (MySub msg)
+addSub sub dict =
+    case sub of
+        Observe elemId _ _ ->
+            Dict.insert elemId sub dict
+
+
+stopObservations : List String -> State msg -> Task Never (State msg)
+stopObservations ids state =
+    case ids of
+        [] ->
+            Task.succeed state
+
+        elemId :: rest ->
+            stopOne elemId state
+                |> Task.andThen (stopObservations rest)
+
+
+stopOne : String -> State msg -> Task Never (State msg)
+stopOne elemId state =
+    case Dict.get elemId state.observations of
+        Nothing ->
+            Task.succeed state
+
+        Just obs ->
+            ObserverFFI.unobserveMutation obs.handle
+                |> Task.andThen (\_ -> Task.succeed { state | observations = Dict.remove elemId state.observations })
+
+
+startObservations : Platform.Router msg SelfMsg -> Dict String (MySub msg) -> List String -> State msg -> Task Never (State msg)
+startObservations router activeSubs ids state =
+    case ids of
+        [] ->
+            Task.succeed state
+
+        elemId :: rest ->
+            case Dict.get elemId activeSubs of
+                Nothing ->
+                    startObservations router activeSubs rest state
+
+                Just (Observe _ config onMutation) ->
+                    startOne router elemId config onMutation state
+                        |> Task.andThen (startObservations router activeSubs rest)
+
+
+startOne : Platform.Router msg SelfMsg -> String -> Config -> (List MutationRecord -> msg) -> State msg -> Task Never (State msg)
+startOne router elemId config onMutation state =
+    ObserverFFI.observeMutation elemId (encodeConfig config) (makeSendSelf router)
+        |> Task.andThen (finishStart elemId onMutation state)
+
+
+encodeConfig : Config -> Json.Decode.Value
+encodeConfig config =
+    Json.Encode.object
+        [ ( "childList", Json.Encode.bool config.childList )
+        , ( "attributes", Json.Encode.bool config.attributes )
+        , ( "characterData", Json.Encode.bool config.characterData )
+        , ( "subtree", Json.Encode.bool config.subtree )
+        , ( "attributeOldValue", Json.Encode.bool config.attributeOldValue )
+        , ( "characterDataOldValue", Json.Encode.bool config.characterDataOldValue )
+        ]
+
+
+makeSendSelf : Platform.Router msg SelfMsg -> Json.Decode.Value -> Task Never ()
+makeSendSelf router event =
+    Platform.sendToSelf router (decodeSelfEvent event)
+
+
+finishStart : String -> (List MutationRecord -> msg) -> State msg -> Json.Decode.Value -> Task Never (State msg)
+finishStart elemId onMutation state handle =
+    Task.succeed { state | observations = Dict.insert elemId (ObservationState handle onMutation) state.observations }
+
+
+updateCallbacks : Dict String (MySub msg) -> List String -> State msg -> Task Never (State msg)
+updateCallbacks activeSubs ids state =
+    case ids of
+        [] ->
+            Task.succeed state
+
+        elemId :: rest ->
+            let
+                updatedState =
+                    case ( Dict.get elemId activeSubs, Dict.get elemId state.observations ) of
+                        ( Just (Observe _ _ onMutation), Just obs ) ->
+                            { state
+                                | observations =
+                                    Dict.insert elemId
+                                        { obs | onMutation = onMutation }
+                                        state.observations
+                            }
+
+                        _ ->
+                            state
+            in
+            updateCallbacks activeSubs rest updatedState
+
+
+decodeSelfEvent : Json.Decode.Value -> SelfMsg
+decodeSelfEvent eventValue =
+    case ObserverFFI.decodeSelfMsg selfMsgDecoder eventValue of
+        Just msg ->
+            msg
+
+        Nothing ->
+            GotMutation []
+
+
+selfMsgDecoder : Json.Decode.Decoder SelfMsg
+selfMsgDecoder =
+    Json.Decode.field "$" Json.Decode.string
+        |> Json.Decode.andThen decodeSelfMsgByType
+
+
+decodeSelfMsgByType : String -> Json.Decode.Decoder SelfMsg
+decodeSelfMsgByType msgType =
+    case msgType of
+        "Mutation" ->
+            Json.Decode.field "a" (Json.Decode.list decodeMutationRecord)
+                |> Json.Decode.map GotMutation
+
+        _ ->
+            Json.Decode.fail ("Unknown self message type: " ++ msgType)
+
+
+decodeMutationRecord : Json.Decode.Decoder MutationRecord
+decodeMutationRecord =
+    Json.Decode.map2 MutationRecord
+        (Json.Decode.field "mutationType" decodeMutationType)
+        (Json.Decode.field "targetId" Json.Decode.string)
+
+
+decodeMutationType : Json.Decode.Decoder MutationType
+decodeMutationType =
+    Json.Decode.field "type" Json.Decode.string
+        |> Json.Decode.andThen decodeMutationTypeByTag
+
+
+decodeMutationTypeByTag : String -> Json.Decode.Decoder MutationType
+decodeMutationTypeByTag tag =
+    case tag of
+        "childList" ->
+            Json.Decode.map2 (\added removed -> ChildListMutation { addedCount = added, removedCount = removed })
+                (Json.Decode.field "addedCount" Json.Decode.int)
+                (Json.Decode.field "removedCount" Json.Decode.int)
+
+        "attributes" ->
+            Json.Decode.map2 (\name old -> AttributeMutation { attributeName = name, oldValue = old })
+                (Json.Decode.field "attributeName" Json.Decode.string)
+                (Json.Decode.field "oldValue" (Json.Decode.nullable Json.Decode.string))
+
+        "characterData" ->
+            Json.Decode.map (\old -> CharacterDataMutation { oldValue = old })
+                (Json.Decode.field "oldValue" (Json.Decode.nullable Json.Decode.string))
+
+        _ ->
+            Json.Decode.fail ("Unknown mutation type: " ++ tag)
+
+
+{-| An empty MutationRecord used as a fallback when decoding fails. -}
+emptyMutationRecord : MutationRecord
+emptyMutationRecord =
+    { mutationType = ChildListMutation { addedCount = 0, removedCount = 0 }
+    , targetId = ""
+    }
+
+
+
+-- ON SELF MSG
+
+
+onSelfMsg : Platform.Router msg SelfMsg -> SelfMsg -> State msg -> Task Never (State msg)
+onSelfMsg router selfMsg state =
+    case selfMsg of
+        GotMutation records ->
+            handleMutation router records state
+
+
+handleMutation : Platform.Router msg SelfMsg -> List MutationRecord -> State msg -> Task Never (State msg)
+handleMutation router records state =
+    case records of
+        [] ->
+            Task.succeed state
+
+        first :: _ ->
+            case Dict.get first.targetId state.observations of
+                Nothing ->
+                    Task.succeed state
+
+                Just obs ->
+                    Platform.sendToApp router (obs.onMutation records)
+                        |> Task.andThen (\_ -> Task.succeed state)

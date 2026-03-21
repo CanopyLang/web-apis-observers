@@ -376,6 +376,160 @@ function _Observer_boxSizeToCanopy(sizeArray) {
 }
 
 
+// ============================================================================
+// MUTATION OBSERVER
+// ============================================================================
+
+
+// Map of active mutation observers keyed by element ID.
+// Each entry: { observer, callback, cleanup }
+var _Observer_mutationObservers = {};
+
+// Map of active mutation handles: handleId -> { elementId, cleanup }
+var _Observer_mutationHandles = {};
+
+
+/**
+ * Encode a single MutationRecord into a Canopy-compatible plain object.
+ */
+function _Observer_encodeMutationRecord(record) {
+	var type = record.type;
+
+	if (type === 'childList') {
+		return {
+			mutationType: {
+				type: 'childList',
+				addedCount: record.addedNodes ? record.addedNodes.length : 0,
+				removedCount: record.removedNodes ? record.removedNodes.length : 0
+			},
+			targetId: record.target && record.target.id ? record.target.id : ''
+		};
+	}
+
+	if (type === 'attributes') {
+		return {
+			mutationType: {
+				type: 'attributes',
+				attributeName: record.attributeName || '',
+				oldValue: record.oldValue !== undefined && record.oldValue !== null ? record.oldValue : null
+			},
+			targetId: record.target && record.target.id ? record.target.id : ''
+		};
+	}
+
+	// characterData
+	return {
+		mutationType: {
+			type: 'characterData',
+			oldValue: record.oldValue !== undefined && record.oldValue !== null ? record.oldValue : null
+		},
+		targetId: record.target && record.target.id ? record.target.id : ''
+	};
+}
+
+
+/**
+ * Start observing an element for DOM mutations.
+ * Returns a Task that succeeds with an opaque handle value.
+ *
+ * @canopy-type String -> Json.Decode.Value -> (Json.Decode.Value -> a) -> Task Never Json.Decode.Value
+ * @name observeMutation
+ */
+var observeMutation = F3(function(elementId, configValue, sendToSelf) {
+	return _Scheduler_binding(function(callback) {
+		var handleId = _Observer_nextHandleId++;
+		var config = _Json_unwrap(configValue);
+
+		var observerConfig = {
+			childList: config.childList === true,
+			attributes: config.attributes === true,
+			characterData: config.characterData === true,
+			subtree: config.subtree === true,
+			attributeOldValue: config.attributeOldValue === true,
+			characterDataOldValue: config.characterDataOldValue === true
+		};
+
+		function startObserving(element) {
+			var observer = new MutationObserver(function(mutationsList) {
+				var encoded = [];
+				for (var i = 0; i < mutationsList.length; i++) {
+					encoded.push(_Observer_encodeMutationRecord(mutationsList[i]));
+				}
+
+				_Scheduler_rawSpawn(
+					sendToSelf(_Json_wrap({ $: 'Mutation', a: encoded }))
+				);
+			});
+
+			observer.observe(element, observerConfig);
+
+			_Observer_mutationObservers[elementId] = observer;
+
+			_Observer_mutationHandles[handleId] = {
+				elementId: elementId,
+				cleanup: function() {
+					var obs = _Observer_mutationObservers[elementId];
+					if (obs) {
+						obs.disconnect();
+						delete _Observer_mutationObservers[elementId];
+					}
+				}
+			};
+		}
+
+		var element = document.getElementById(elementId);
+		if (element) {
+			startObserving(element);
+		} else {
+			// Wait for the element to appear using a temporary MutationObserver
+			var waitObs = new MutationObserver(function(mutations, obs) {
+				var el = document.getElementById(elementId);
+				if (el) {
+					obs.disconnect();
+					startObserving(el);
+				}
+			});
+			waitObs.observe(document.body || document.documentElement, {
+				childList: true,
+				subtree: true
+			});
+
+			_Observer_mutationHandles[handleId] = {
+				elementId: elementId,
+				cleanup: function() {
+					waitObs.disconnect();
+					var obs = _Observer_mutationObservers[elementId];
+					if (obs) {
+						obs.disconnect();
+						delete _Observer_mutationObservers[elementId];
+					}
+				}
+			};
+		}
+
+		callback(_Scheduler_succeed(handleId));
+	});
+});
+
+
+/**
+ * Stop observing mutations on a handle.
+ *
+ * @canopy-type Json.Decode.Value -> Task Never ()
+ * @name unobserveMutation
+ */
+var unobserveMutation = function(handleId) {
+	return _Scheduler_binding(function(callback) {
+		var handle = _Observer_mutationHandles[handleId];
+		if (handle) {
+			handle.cleanup();
+			delete _Observer_mutationHandles[handleId];
+		}
+		callback(_Scheduler_succeed(_Utils_Tuple0));
+	});
+};
+
+
 /**
  * Decode a self-message event value using a decoder.
  *
